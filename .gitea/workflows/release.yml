@@ -1,0 +1,88 @@
+name: Release
+
+# Release pipeline on Gitea Actions (issue #58 - standard-override
+# close-out): the Gitea pull-mirror syncs the v* tag from GitHub and the
+# synced push fires this workflow - GitHub runs no release pipeline, it is
+# only the distribution endpoint. Both binaries build on Gitea runners and
+# each job publishes its asset pair to the GitHub Release for the tag via
+# gh pinned to GH_HOST=github.com (repo secret GH_RELEASE_PAT, a GitHub PAT
+# with contents:write; it must be configured on the Gitea mirror - secrets
+# never sync). The client auto-updater reads api.github.com
+# releases/latest, so the asset names are part of the updater contract
+# (crates/update) and must stay byte-identical:
+#   activity-daemon-windows-x86_64.exe[.sha256]   <- windows-latest leg
+#   activity-server-linux-x86_64[.sha256]         <- release leg
+#
+# Runner prerequisites: the [release] label is the devbox host-mode release
+# runner (the one tm1craft's pipeline already uses); windows-latest needs a
+# Windows runner registered on the Gitea instance with that exact label
+# (git + Rust/MSVC toolchain + gh - none existed when this landed, see
+# issue #58).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            package: activity-cli
+            bin: activity-daemon.exe
+            artifact: activity-daemon-windows-x86_64.exe
+          - os: release
+            package: server
+            bin: server
+            artifact: activity-server-linux-x86_64
+    name: Build ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release -p ${{ matrix.package }}
+
+      - name: Stage artifacts with sha256
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          sha256sum "dist/${{ matrix.artifact }}" > "dist/${{ matrix.artifact }}.sha256"
+
+      - name: Publish to the GitHub Release for this tag
+        shell: bash
+        env:
+          GH_RELEASE_PAT: ${{ secrets.GH_RELEASE_PAT }}
+        run: |
+          set -euo pipefail
+          repo="Cubewise-JoeCHK/activity-daemon"
+          tag="${GITHUB_REF_NAME}"
+          # gh must talk to github.com: on Gitea Actions GITHUB_API_URL
+          # points at the Gitea instance (same pin as tm1craft's pipeline).
+          export GH_HOST="github.com"
+          export GH_TOKEN="${GH_RELEASE_PAT}"
+          # Both legs race for the same release - retry the get-or-create
+          # a few times before failing loudly.
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+              break
+            fi
+            if gh release create "$tag" -R "$repo" -t "$tag" --notes "" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
+          gh release view "$tag" -R "$repo" >/dev/null
+          gh release upload "$tag" -R "$repo" --clobber \
+            "dist/${{ matrix.artifact }}" \
+            "dist/${{ matrix.artifact }}.sha256"
