@@ -1,0 +1,13 @@
+[package]
+name = "watcher-video"
+description = "Meeting video watcher: MP4 (H.264+AAC) sink via Windows Media Foundation for activity-daemon"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+log = "0.4"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }

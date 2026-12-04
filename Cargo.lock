@@ -2704,6 +2704,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "watcher-video"
+version = "0.2.4"
+dependencies = [
+ "log",
+ "windows",
+]
+
+[[package]]
 name = "watcher-window"
 version = "0.2.4"
 dependencies = [
