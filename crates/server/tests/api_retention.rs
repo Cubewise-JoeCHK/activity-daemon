@@ -45,13 +45,13 @@ fn state_in(dir: &TempDir, retention: RetentionConfig) -> AppState {
     .expect("test app state")
 }
 
-/// Seed one raw frame file into a month of the store under `dir`.
-fn seed_raw(dir: &TempDir, month: &str, day: &str, name: &str) -> u64 {
+/// Seed one raw media file of `kind` into a month of the store under `dir`.
+fn seed_raw(dir: &TempDir, kind: &str, month: &str, day: &str, name: &str) -> u64 {
     let (year, rest) = month.split_once('-').expect("month shape");
     let path = dir
         .0
         .join("media")
-        .join("frames")
+        .join(kind)
         .join(year)
         .join(rest)
         .join(day)
@@ -100,14 +100,21 @@ async fn retention_endpoint_reports_disabled_default_state() {
     let today = chrono::Local::now().date_naive();
     let cold_month = month_key_of(today, 13);
     let current_month = month_key_of(today, 0);
-    seed_raw(&dir, &cold_month, "15", "120000_D1_a.jpg");
-    seed_raw(&dir, &current_month, "01", "120000_D1_now.jpg");
+    seed_raw(&dir, "frames", &cold_month, "15", "120000_D1_a.jpg");
+    // Issue #79: video raws are in retention scope - a cold video month is
+    // pending exactly like a cold frames month.
+    seed_raw(&dir, "video", &cold_month, "15", "100000_mic.mkv");
+    seed_raw(&dir, "frames", &current_month, "01", "120000_D1_now.jpg");
 
     let (status, payload) = get_retention(state_in(&dir, RetentionConfig::default())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["enabled"], false);
     assert_eq!(payload["hot_days"], 365);
     assert!(payload["hot_bytes"]["frames"].as_u64().expect("frames") > 0);
+    assert!(
+        payload["hot_bytes"]["video"].as_u64().expect("video") > 0,
+        "hot_bytes carries a video entry: {payload}"
+    );
     assert_eq!(payload["bundle_count"], 0);
     // Issue #39: per-bundle tiers and the minio block are always present;
     // with the stage disabled nothing is moved.
@@ -138,18 +145,25 @@ async fn retention_endpoint_reflects_enabled_config() {
     // current month stays hot forever.
     let cold_month = month_key_of(today, 2);
     let current_month = month_key_of(today, 0);
-    seed_raw(&dir, &cold_month, "15", "120000_D1_old.jpg");
-    seed_raw(&dir, &current_month, "01", "120000_D1_now.jpg");
+    seed_raw(&dir, "frames", &cold_month, "15", "120000_D1_old.jpg");
+    seed_raw(&dir, "frames", &current_month, "01", "120000_D1_now.jpg");
 
     let cfg = RetentionConfig {
         enabled: true,
         hot_days: 30,
         ..RetentionConfig::default()
     };
+    // A hot video month stays out of the pending list while its bytes are
+    // reported under hot_bytes (kind-agnostic stats, issue #79).
+    let video_bytes = seed_raw(&dir, "video", &current_month, "02", "090000_mic.mkv");
     let (status, payload) = get_retention(state_in(&dir, cfg)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["enabled"], true);
     assert_eq!(payload["hot_days"], 30);
+    assert_eq!(
+        payload["hot_bytes"]["video"].as_u64().expect("video"),
+        video_bytes
+    );
     let pending: Vec<&str> = payload["months_pending"]
         .as_array()
         .expect("months_pending")

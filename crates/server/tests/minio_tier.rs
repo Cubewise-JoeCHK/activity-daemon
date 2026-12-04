@@ -22,6 +22,7 @@
 //! (corrupted fetches through a real upload), and a retry after an
 //! unreachable endpoint succeeds.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,7 @@ use futures::StreamExt;
 use server::minio::{
     read_move_state, BundleTier, MinioConfig, MinioTier, MoveStatus, ObjectStream,
 };
-use server::retention::{self, RetentionConfig, RetentionStore};
+use server::retention::{self, BundleManifest, RetentionConfig, RetentionStore};
 use sha2::Digest as _;
 
 /// `test/` prefix so integration runs never touch production keys.
@@ -116,7 +117,8 @@ impl Drop for TempDir {
 }
 
 /// A store with `2025-01` bundled the retention way (raw + verified
-/// archive on disk, raws pruned).
+/// archive on disk, raws pruned). The month holds a frame and a meeting
+/// video (issue #79), so every move below covers a video-carrying bundle.
 fn store_with_bundle(tag: &str) -> (TempDir, RetentionStore) {
     let dir = TempDir::new(tag);
     let media_dir = dir.0.join("data").join("media");
@@ -124,6 +126,9 @@ fn store_with_bundle(tag: &str) -> (TempDir, RetentionStore) {
     let raw = media_dir.join("frames").join("2025").join("01").join("15");
     std::fs::create_dir_all(&raw).expect("mkdir");
     std::fs::write(raw.join("120000_D1_a.jpg"), b"integration-frame-bytes").expect("write raw");
+    let video = media_dir.join("video").join("2025").join("01").join("15");
+    std::fs::create_dir_all(&video).expect("mkdir");
+    std::fs::write(video.join("100000_mic.mkv"), b"integration-video-bytes").expect("write video");
     let cfg = RetentionConfig {
         enabled: true,
         hot_days: 365,
@@ -132,7 +137,37 @@ fn store_with_bundle(tag: &str) -> (TempDir, RetentionStore) {
     let today = NaiveDate::from_ymd_opt(2026, 11, 7).expect("today");
     let report = retention::run_pass(&store, &cfg, today);
     assert_eq!(report.bundled, vec![COLD_MONTH.to_string()]);
+    // The verified bundle lists the video member: the move stage uploads
+    // archives that carry every in-scope kind.
+    let paths = bundled_member_paths(&store, COLD_MONTH);
+    assert!(
+        paths.contains(&"video/2025/01/15/100000_mic.mkv".to_string()),
+        "video member in bundle: {paths:?}"
+    );
     (dir, store)
+}
+
+/// Member paths recorded in a bundle's `_manifest.json` (the first tar
+/// member of the zstd-compressed archive).
+fn bundled_member_paths(store: &RetentionStore, month: &str) -> Vec<String> {
+    let file = std::fs::File::open(store.bundle_path(month)).expect("open bundle");
+    let decoder = zstd::stream::Decoder::new(file).expect("zstd decoder");
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries().expect("tar entries") {
+        let mut entry = entry.expect("tar entry");
+        let name = entry
+            .path()
+            .expect("tar path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if name == "_manifest.json" {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("manifest bytes");
+            let manifest: BundleManifest = serde_json::from_slice(&data).expect("manifest parse");
+            return manifest.members.iter().map(|m| m.path.clone()).collect();
+        }
+    }
+    panic!("bundle has no _manifest.json member");
 }
 
 fn object_key(name: &str) -> String {
@@ -158,11 +193,13 @@ fn skip_note() {
 
 #[tokio::test]
 async fn real_move_roundtrip_verifies_and_removes_the_hub_copy() {
+    // The local fixture (bundle a video-carrying month, verify its
+    // manifest) runs even without an endpoint; only the network part skips.
+    let (_dir, store) = store_with_bundle("roundtrip");
     let Some(env) = TestEnv::from_env() else {
         skip_note();
         return;
     };
-    let (_dir, store) = store_with_bundle("roundtrip");
 
     let today = NaiveDate::from_ymd_opt(2026, 11, 7).expect("today");
     let report = server::minio::move_pass(&store, &env.cfg, &env.tier, today).await;
@@ -203,11 +240,11 @@ async fn real_move_roundtrip_verifies_and_removes_the_hub_copy() {
 
 #[tokio::test]
 async fn real_verify_failure_keeps_the_hub_copy_then_retry_moves() {
+    let (_dir, store) = store_with_bundle("verify-failure");
     let Some(env) = TestEnv::from_env() else {
         skip_note();
         return;
     };
-    let (_dir, store) = store_with_bundle("verify-failure");
 
     // Corrupted fetches: the round trip must fail and the hub copy stays.
     let corrupting = CorruptingTier(&env.tier);
@@ -239,11 +276,11 @@ async fn real_verify_failure_keeps_the_hub_copy_then_retry_moves() {
 
 #[tokio::test]
 async fn real_unreachable_endpoint_fails_then_a_restored_one_moves() {
+    let (_dir, store) = store_with_bundle("unreachable");
     let Some(env) = TestEnv::from_env() else {
         skip_note();
         return;
     };
-    let (_dir, store) = store_with_bundle("unreachable");
 
     // An endpoint nothing listens on: every upload fails (fast, local),
     // the hub copy stays, and the failure is recorded.
