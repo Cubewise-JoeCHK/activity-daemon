@@ -56,8 +56,10 @@ history, no merge commit, no bypass noise); a `--no-ff` merge commit or a
 direct push gets through with "Bypassed rule violations" warnings, which is
 accepted when the owner asked for the merge. Releases are tag-driven:
 bump the workspace version in a `chore:` commit, push `main`, then push an
-annotated `vX.Y.Z` tag - the Release workflow builds and publishes the
-artifacts, and CI must be green on the same push.
+annotated `vX.Y.Z` tag - the Gitea mirror syncs the tag and
+`.gitea/workflows/release.yml` (issue #58) builds the binaries on Gitea
+runners and publishes the assets to the GitHub Release (the updaters read
+GitHub Releases), and CI must be green on the same push.
 
 ## Toolchain on the owner's Windows machine
 

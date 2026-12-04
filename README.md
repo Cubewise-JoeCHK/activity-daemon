@@ -148,6 +148,11 @@ daily check is comfortably inside it) and failures (network down, 403 rate
 limit, malformed JSON, no releases yet) are logged and ignored: the daemon
 keeps running and retries after the interval.
 
+Releases are cut by the Gitea Actions pipeline (issue #58): the Gitea
+mirror (git.joechowhk.internal) builds both binaries when a `v*` tag syncs
+and publishes the four assets to the GitHub Release for the tag - GitHub
+hosts the release, Gitea runs the pipeline (see docs/process.md).
+
 Config (`[sync]` in config.toml):
 
 ```
