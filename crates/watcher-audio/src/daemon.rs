@@ -100,6 +100,7 @@ pub fn grace_stop_s(cfg: &Config) -> u64 {
 pub fn run(cfg: &Config, db: &Db, shutdown: &AtomicBool) -> anyhow::Result<()> {
     let data_dir = resolve_data_dir(cfg);
     let media_root = data_dir.join("media").join("audio");
+    let video_root = data_dir.join("media").join("video");
     let control_path = data_dir.join("record.json");
     let log = Log::open(&data_dir.join("logs").join("audio.log"));
 
@@ -108,11 +109,10 @@ pub fn run(cfg: &Config, db: &Db, shutdown: &AtomicBool) -> anyhow::Result<()> {
         data_dir.display(),
         cfg.sync.device_name
     ));
-    if let Err(e) = std::fs::create_dir_all(&media_root) {
-        log.warn(&format!(
-            "cannot create media root {}: {e}",
-            media_root.display()
-        ));
+    for root in [&media_root, &video_root] {
+        if let Err(e) = std::fs::create_dir_all(root) {
+            log.warn(&format!("cannot create media root {}: {e}", root.display()));
+        }
     }
 
     // WASAPI needs COM on this thread (detector polls from the run loop).
@@ -263,10 +263,32 @@ pub fn run(cfg: &Config, db: &Db, shutdown: &AtomicBool) -> anyhow::Result<()> {
             }
         }
 
-        // 6. Retention sweep every hour.
+        // 6. Retention sweep every hour (audio tree, then the video tree
+        // of the v0.3.0 recorder - #77; empty until #76 ships).
         if last_retention.elapsed() >= RETENTION_INTERVAL {
             last_retention = Instant::now();
-            run_retention_sweep(&data_dir, &media_root, cfg, db, &log);
+            run_retention_sweep(
+                &data_dir,
+                &media_root,
+                &RetentionBudget {
+                    max_age_days: cfg.audio.max_age_days,
+                    max_total_mb: cfg.audio.max_total_mb,
+                },
+                "audio",
+                db,
+                &log,
+            );
+            run_retention_sweep(
+                &data_dir,
+                &video_root,
+                &RetentionBudget {
+                    max_age_days: cfg.video.max_age_days,
+                    max_total_mb: cfg.video.max_total_mb,
+                },
+                "video",
+                db,
+                &log,
+            );
         }
 
         std::thread::sleep(Duration::from_millis(TICK_MS));
@@ -585,16 +607,20 @@ fn insert_media_rows_impl(
     }
 }
 
-/// One hourly retention sweep: walk `media/audio`, delete oldest-first
-/// within the configured budgets, sparing files whose `media` index row is
-/// not synced yet (ADR rev 5).
-fn run_retention_sweep(data_dir: &Path, media_root: &Path, cfg: &Config, db: &Db, log: &Log) {
-    let budget = RetentionBudget {
-        max_age_days: cfg.audio.max_age_days,
-        max_total_mb: cfg.audio.max_total_mb,
-    };
-    let protected = unsynced_media_paths(db, log);
-    let outcome = sweep(data_dir, media_root, &budget, &protected);
+/// One hourly retention sweep over `media_root` (the audio or the video
+/// tree): delete oldest-first within the configured budget, sparing files
+/// whose `media` index row is not synced yet (ADR rev 5). `kind` selects
+/// which `media` rows count as unsynced protection and labels the log.
+fn run_retention_sweep(
+    data_dir: &Path,
+    media_root: &Path,
+    budget: &RetentionBudget,
+    kind: &str,
+    db: &Db,
+    log: &Log,
+) {
+    let protected = unsynced_media_paths(db, kind, log);
+    let outcome = sweep(data_dir, media_root, budget, &protected);
     for path in &outcome.deleted {
         log.info(&format!("retention deleted: {}", path.display()));
     }
@@ -609,22 +635,23 @@ fn run_retention_sweep(data_dir: &Path, media_root: &Path, cfg: &Config, db: &Db
     }
     if outcome.protected_unsynced > 0 {
         log.info(&format!(
-            "retention spared {} not-yet-synced file(s)",
+            "retention spared {} not-yet-synced {kind} file(s)",
             outcome.protected_unsynced
         ));
     }
     if !outcome.deleted.is_empty() || !outcome.removed_part_files.is_empty() {
         log.info(&format!(
-            "retention sweep done: {} file(s) deleted, {} part file(s) removed",
+            "retention sweep done ({kind}): {} file(s) deleted, {} part file(s) removed",
             outcome.deleted.len(),
             outcome.removed_part_files.len()
         ));
     }
 }
 
-/// Relative paths (forward slashes) of audio files whose `media` index row
-/// is not synced to the hub yet. These are never pruned (ADR rev 5).
-fn unsynced_media_paths(db: &Db, log: &Log) -> HashSet<String> {
+/// Relative paths (forward slashes) of `kind` media files whose `media`
+/// index row is not synced to the hub yet. These are never pruned (ADR
+/// rev 5).
+fn unsynced_media_paths(db: &Db, kind: &str, log: &Log) -> HashSet<String> {
     const LIMIT: u32 = 100_000;
     let mut out = HashSet::new();
     let rows = match db.fetch_unsynced_events(LIMIT) {
@@ -646,7 +673,7 @@ fn unsynced_media_paths(db: &Db, log: &Log) -> HashSet<String> {
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&row.data) else {
             continue;
         };
-        if data["kind"] == "audio" {
+        if data["kind"] == kind {
             if let Some(path) = data["path"].as_str() {
                 out.insert(path.to_string());
             }
@@ -768,5 +795,125 @@ mod grace_tests {
         std::env::set_var(ENV_GRACE_STOP_S, "99999");
         assert_eq!(grace_stop_s(&cfg), 42);
         std::env::remove_var(ENV_GRACE_STOP_S);
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "watcher-audio-daemon-rt-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn set_mtime(path: &Path, age_days: f64) {
+        let mtime = SystemTime::now() - Duration::from_secs_f64(age_days * 86_400.0);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open for mtime");
+        file.set_modified(mtime).expect("set mtime");
+    }
+
+    fn insert_video_row(db: &Db, rel: &str) -> i64 {
+        db.insert_media_index(
+            "video",
+            rel,
+            1000,
+            "aa16bb16cc16dd16",
+            "watcher-audio",
+            "laptop",
+        )
+        .expect("insert video index row")
+    }
+
+    #[test]
+    fn unsynced_media_paths_filter_by_kind() {
+        let db = Db::open_in_memory().expect("db");
+        db.insert_media_index(
+            "audio",
+            "media/audio/2026/12/04/meet.m4a",
+            10,
+            "aa16bb16cc16dd16",
+            "watcher-audio",
+            "laptop",
+        )
+        .expect("audio row");
+        insert_video_row(&db, "media/video/2026/12/04/meet.mp4");
+        db.insert_event(
+            &EventEnvelope {
+                bucket: "window-watcher".to_string(),
+                timestamp: "2026-12-04T09:00:00+08:00".to_string(),
+                duration_s: 1.0,
+                data: serde_json::json!({"app": "x"}),
+            },
+            "laptop",
+        )
+        .expect("plain row");
+
+        let log = Log::stderr_only();
+        let audio = unsynced_media_paths(&db, "audio", &log);
+        let video = unsynced_media_paths(&db, "video", &log);
+        assert_eq!(
+            audio,
+            ["media/audio/2026/12/04/meet.m4a".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            video,
+            ["media/video/2026/12/04/meet.mp4".to_string()]
+                .into_iter()
+                .collect()
+        );
+    }
+
+    /// #77: the video sweep mirrors the audio rule - files whose `media`
+    /// row is not synced yet are never deleted, even when far outside the
+    /// budget; only synced files age out (delete-on-ack stays the sole
+    /// deletion path for synced files).
+    #[test]
+    fn video_sweep_spares_unsynced_and_deletes_expired_synced() {
+        let dir = temp_dir("videosweep");
+        let db = Db::open_in_memory().expect("db");
+        let video_root = dir.join("media").join("video").join("2026").join("01");
+        std::fs::create_dir_all(&video_root).expect("mkdir video tree");
+
+        let unsynced = video_root.join("unsynced_meet.mp4");
+        std::fs::write(&unsynced, vec![0u8; 1000]).expect("write unsynced");
+        set_mtime(&unsynced, 120.0);
+        insert_video_row(&db, "media/video/2026/01/unsynced_meet.mp4");
+
+        let synced = video_root.join("synced_meet.mp4");
+        std::fs::write(&synced, vec![0u8; 1000]).expect("write synced");
+        set_mtime(&synced, 120.0);
+        let synced_row = insert_video_row(&db, "media/video/2026/01/synced_meet.mp4");
+        db.mark_synced(&[synced_row]).expect("mark synced");
+
+        let log = Log::stderr_only();
+        let budget = RetentionBudget {
+            max_age_days: 60,
+            max_total_mb: 10 * 1024,
+        };
+        run_retention_sweep(&dir, &video_root, &budget, "video", &db, &log);
+
+        assert!(
+            unsynced.exists(),
+            "the budget must never delete an unsynced video"
+        );
+        assert!(
+            !synced.exists(),
+            "an expired synced video must age out of the budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
