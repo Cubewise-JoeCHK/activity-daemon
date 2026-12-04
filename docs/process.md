@@ -14,12 +14,20 @@
 
 ## Release flow
 
-1. Tag `vX.Y.Z` on main.
-2. CI (`.github/workflows/release.yml`) builds the windows x86_64 CLI exe
-   and the linux x86_64 server binary, computes sha256 checksums, and
-   attaches everything to a GitHub Release.
-3. Releases feed auto-update (#17): clients detect a newer release and
-   self-update from these artifacts.
+1. Bump the workspace version in a `chore:` commit on `main`, push to
+   GitHub, then push an annotated `vX.Y.Z` tag there (GitHub stays the
+   source of truth).
+2. The Gitea pull-mirror (git.joechowhk.internal) syncs the tag push and
+   fires `.gitea/workflows/release.yml` on Gitea Actions (issue #58: the
+   release pipeline runs on Gitea - zero GitHub Actions minutes).
+3. The workflow builds the windows x86_64 CLI exe (`windows-latest`
+   runner) and the linux x86_64 server binary (`release` runner), computes
+   sha256 checksums, and publishes both pairs to the GitHub Release for
+   the tag via the GitHub API (repo secret `GH_RELEASE_PAT`).
+4. Releases feed auto-update (#17): the updaters detect a newer
+   `releases/latest` on api.github.com and self-update from these
+   artifacts - asset names are part of the updater contract, never rename
+   them.
 
 ## Post-milestone retro
 
