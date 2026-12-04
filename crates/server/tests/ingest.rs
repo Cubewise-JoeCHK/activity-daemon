@@ -6,8 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use activity_core::Db;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use bytes::Bytes;
 use serde_json::json;
 use server::{build_router, AppState, AuthConfig};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 /// Self-cleaning temp directory (children of the test state live in here).
@@ -407,6 +409,66 @@ async fn media_put_is_idempotent_overwrite() {
     }
     let content = std::fs::read(dir.0.join("media/screen/2026/11/04/frame.jpg")).expect("file");
     assert_eq!(content, b"fake-media-bytes");
+}
+
+/// Issue #79: the media PUT path must handle a multi-tens-of-MB meeting
+/// video (kind `video`) - body streamed to disk across many frames,
+/// sha256-verified, with no size cap. Test-sized (~32 MiB), not GB-scale.
+#[tokio::test]
+async fn media_put_video_multi_tens_of_mb_streamed_and_verified() {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    const CHUNKS: usize = 32;
+    let (dir, state) = test_state("media-video-large");
+    let app = build_router(state);
+
+    // Deterministic ~32 MiB body delivered as 32 one-MiB frames: the
+    // handler's per-frame streaming loop, not a single buffered chunk.
+    let mut hasher = Sha256::new();
+    let mut chunks: Vec<Bytes> = Vec::with_capacity(CHUNKS);
+    for index in 0..CHUNKS {
+        let chunk = vec![index as u8; CHUNK_BYTES];
+        hasher.update(&chunk);
+        chunks.push(Bytes::from(chunk));
+    }
+    let expected_sha = format!("{:x}", hasher.finalize());
+    let total_bytes = (CHUNKS * CHUNK_BYTES) as u64;
+    let body = Body::from_stream(futures::stream::iter(
+        chunks
+            .into_iter()
+            .map(Ok::<Bytes, std::convert::Infallible>),
+    ));
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/ingest/media/video/2026-11-04/meeting_0001.mkv")
+                .header("X-SHA256", &expected_sha)
+                .body(body)
+                .expect("request"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK);
+    let ack = body_json(res).await;
+    assert_eq!(ack["stored"], "media/video/2026/11/04/meeting_0001.mkv");
+    assert_eq!(ack["bytes"], total_bytes);
+    assert_eq!(ack["sha256"], expected_sha);
+
+    // The durable file holds every byte and matches the verified digest.
+    let stored = dir
+        .0
+        .join("media")
+        .join("video")
+        .join("2026")
+        .join("11")
+        .join("04")
+        .join("meeting_0001.mkv");
+    let stored_bytes = std::fs::read(&stored).expect("stored file");
+    assert_eq!(stored_bytes.len() as u64, total_bytes);
+    let mut disk_hasher = Sha256::new();
+    disk_hasher.update(&stored_bytes);
+    assert_eq!(format!("{:x}", disk_hasher.finalize()), expected_sha);
 }
 
 #[tokio::test]
