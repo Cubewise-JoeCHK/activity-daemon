@@ -1,12 +1,13 @@
-//! Hub-side media retention (issue #38): finished months of screen frames
-//! and meeting audio are packed into monthly `bundles/<YYYY-MM>.tar.zst`
-//! archives so the raw file sprawl is bounded on the hub.
+//! Hub-side media retention (issue #38): finished months of screen frames,
+//! meeting audio and meeting video are packed into monthly
+//! `bundles/<YYYY-MM>.tar.zst` archives so the raw file sprawl is bounded
+//! on the hub.
 //!
-//! Contract (owner decision v1.2, 2026-11-06):
-//! - Scope is raw media only: `media/frames/...` and `media/audio/...`.
-//!   Events in SQLite and derived artifacts (transcripts, summaries) are
-//!   exempt - this module never opens the database and never leaves the
-//!   media tree.
+//! Contract (owner decision v1.2, 2026-11-06; video added by issue #79):
+//! - Scope is raw media only: `media/frames/...`, `media/audio/...` and
+//!   `media/video/...`. Events in SQLite and derived artifacts (transcripts,
+//!   summaries) are exempt - this module never opens the database and never
+//!   leaves the media tree.
 //! - A month is eligible once it is *fully elapsed* AND its last day lies
 //!   strictly beyond the hot window (`hot_days`, default 365). The current
 //!   month is structurally never eligible.
@@ -45,9 +46,10 @@ use activity_core::CoreError;
 
 use crate::minio;
 
-/// Media kinds in retention scope (issue #38: frames + audio only). Other
-/// kinds under `media/` are never bundled and never deleted.
-const MEDIA_KINDS: [&str; 2] = ["frames", "audio"];
+/// Media kinds in retention scope (issue #38: frames + audio; issue #79
+/// adds video). Other kinds under `media/` are never bundled and never
+/// deleted.
+const MEDIA_KINDS: [&str; 3] = ["frames", "audio", "video"];
 
 /// Name of the self-describing first tar member.
 const MANIFEST_NAME: &str = "_manifest.json";
@@ -1228,21 +1230,23 @@ mod tests {
         let (a, a_content) = put_raw(&store, "frames", "2025-10", "31", "120000_D1_a.jpg", "a");
         let (b, _) = put_raw(&store, "frames", "2025-10", "05", "090000_D2_b.jpg", "b");
         let (c, c_content) = put_raw(&store, "audio", "2025-10", "12", "101500_mic_c.ogg", "c");
+        // Issue #79: meeting video is in retention scope like any raw kind.
+        let (v, v_content) = put_raw(&store, "video", "2025-10", "18", "100000_mic_v.mkv", "v");
 
         let report = run_pass(&store, &enabled(365), cold_month_today());
         assert_eq!(report.bundled, vec!["2025-10".to_string()]);
         assert_eq!(report.pruned.len(), 1);
         assert_eq!(report.pruned[0].0, "2025-10");
-        assert_eq!(report.pruned[0].1, 3, "three files removed");
+        assert_eq!(report.pruned[0].1, 4, "four files removed");
         assert_eq!(report.skipped, Vec::<(String, String)>::new());
 
         // Raws gone (targeted removal), bundle + sidecar present.
-        assert!(!a.exists() && !b.exists() && !c.exists());
+        assert!(!a.exists() && !b.exists() && !c.exists() && !v.exists());
         let bundle = store.bundle_path("2025-10");
         assert!(bundle.exists());
         assert!(bundle.with_file_name("2025-10.tar.zst.sha256").exists());
 
-        // Manifest is a member and lists all three files with checksums.
+        // Manifest is a member and lists all four files with checksums.
         let manifest: BundleManifest =
             serde_json::from_slice(&read_member(&bundle, MANIFEST_NAME).expect("manifest member"))
                 .expect("manifest parse");
@@ -1254,10 +1258,12 @@ mod tests {
                 "audio/2025/10/12/101500_mic_c.ogg",
                 "frames/2025/10/05/090000_D2_b.jpg",
                 "frames/2025/10/31/120000_D1_a.jpg",
+                "video/2025/10/18/100000_mic_v.mkv",
             ]
         );
         assert_eq!(manifest.members[0].sha256, sha256_bytes(&c_content));
         assert_eq!(manifest.members[2].sha256, sha256_bytes(&a_content));
+        assert_eq!(manifest.members[3].sha256, sha256_bytes(&v_content));
         for member in &manifest.members {
             let content = read_member(&bundle, &member.path).expect("member content");
             assert_eq!(content.len() as u64, member.bytes);
@@ -1272,6 +1278,7 @@ mod tests {
         // Day/month dirs tidied away for pruned months.
         assert!(!store.media_dir.join("frames/2025/10").exists());
         assert!(!store.media_dir.join("audio/2025/10").exists());
+        assert!(!store.media_dir.join("video/2025/10").exists());
 
         // Second pass: nothing left to do.
         let again = run_pass(&store, &enabled(365), cold_month_today());
@@ -1475,6 +1482,7 @@ mod tests {
         let (a, _) = put_raw(&store, "frames", "2025-03", "01", "120000_D1_a.jpg", "aaaa");
         let (b, _) = put_raw(&store, "frames", "2026-06", "20", "120000_D1_b.jpg", "bbbb");
         let (c, _) = put_raw(&store, "audio", "2026-11", "06", "080000_mic.ogg", "cccc");
+        let (v, _) = put_raw(&store, "video", "2026-05", "12", "090000_mic.mkv", "vvvv");
         let cfg = enabled(365);
         let stats = collect_stats(&store, &cfg, cold_month_today());
 
@@ -1489,6 +1497,10 @@ mod tests {
         assert_eq!(
             stats.hot_bytes.get("audio").copied().unwrap_or(0),
             file_len(&c)
+        );
+        assert_eq!(
+            stats.hot_bytes.get("video").copied().unwrap_or(0),
+            file_len(&v)
         );
         assert_eq!(stats.months_pending.len(), 1);
         assert_eq!(stats.months_pending[0].month, "2025-03");
