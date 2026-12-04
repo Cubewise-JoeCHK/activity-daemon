@@ -4,10 +4,8 @@ description = "Meeting video watcher: MP4 (H.264+AAC) sink via Windows Media Fou
 version.workspace = true
 edition.workspace = true
 
-[dependencies]
-log = "0.4"
-
 [target.'cfg(windows)'.dependencies]
+log = "0.4"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",

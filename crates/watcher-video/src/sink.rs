@@ -112,8 +112,9 @@ impl PartFile {
     }
 
     /// Pretend the file is at `total` bytes (size-cap tests without
-    /// allocating 4 GiB).
-    #[cfg(test)]
+    /// allocating 4 GiB). Windows-only because the only caller is the
+    /// Media Foundation sink's test module.
+    #[cfg(all(test, windows))]
     pub(crate) fn set_total_for_tests(&mut self, total: u64) {
         self.total_bytes = total;
     }
