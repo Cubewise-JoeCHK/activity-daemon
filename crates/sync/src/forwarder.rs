@@ -474,6 +474,59 @@ mod tests {
     }
 
     #[test]
+    fn verified_video_upload_with_accepted_batch_deletes_the_local_mp4() {
+        // Issue #77: the delete-on-ack contract asserted explicitly for
+        // kind `video`. The sync path is kind-agnostic, so a video file
+        // follows the same rule as audio: local deletion happens only when
+        // the PUT ack echoed the sha256 of the received bytes AND the
+        // batch accepted the referencing index row.
+        let dir = temp_dir("videoack");
+        let db = Db::open_in_memory().expect("db");
+        insert_plain(&db, "a");
+        let rel = "media/video/2026/12/05/meet_video.mp4";
+        db.insert_media_index(
+            "video",
+            rel,
+            10,
+            "aa16bb16cc16dd16",
+            "watcher-audio",
+            "laptop",
+        )
+        .expect("insert video index row");
+        let file_path = dir.join(rel);
+        std::fs::create_dir_all(file_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file_path, b"mp4-bytes!").expect("write mp4");
+
+        let client = FakeClient::ok();
+        let settings = SyncSettings::new("http://hub:8080", "laptop");
+        let stats = sync_once(&client, &settings, &db, &dir).expect("sync round");
+
+        // sha256-verified PUT first (the fake hub echoes the received
+        // bytes' checksum), index row batch second.
+        let calls = client.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls[0]
+                .starts_with("put http://hub:8080/ingest/media/video/2026-12-05/meet_video.mp4"),
+            "{calls:?}"
+        );
+        let put_sha = calls[0].split_whitespace().last().expect("put sha");
+        assert_eq!(put_sha.len(), 64, "ack sha256 must be present: {calls:?}");
+        assert!(calls[1].starts_with("post http://hub:8080/ingest/events"));
+        assert_eq!(stats.uploaded_files, 1, "the upload must be verified");
+        assert_eq!(stats.accepted, 2, "plain event + video index row");
+        assert_eq!(db.unsynced_count().expect("count"), 0);
+
+        // The contract itself: the local MP4 is gone after the verified
+        // ack + index acceptance.
+        assert!(
+            !file_path.exists(),
+            "sha256-verified upload + accepted video row must delete the local MP4"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn verified_put_without_batch_acceptance_keeps_the_file() {
         // The hub verified the PUT, but dies before the batch POST: the
         // PUT ack alone is NOT deletion clearance - the file must stay so
