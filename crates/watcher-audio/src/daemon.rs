@@ -760,6 +760,11 @@ fn make_detector(process_list: &[String], log: &Log) -> Box<dyn ConferenceWatche
     } else {
         log.info("detection mode: audio-session (preferred), process-running fallback on errors");
     }
+    log.info(&format!(
+        "silence watch: WARN when nothing is detected for {}s, then every {}s",
+        crate::detect::SILENCE_FIRST_WARN_S,
+        crate::detect::SILENCE_REPEAT_WARN_S
+    ));
     Box::new(crate::win_detector::ConferencingDetector::new(
         process_list,
         log.clone(),
