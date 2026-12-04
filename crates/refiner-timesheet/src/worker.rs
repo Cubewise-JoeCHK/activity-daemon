@@ -1086,6 +1086,7 @@ mod tests {
             .await
             .expect("worker must stop on shutdown")
             .expect("worker task");
+        drop(hub_db);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -1144,6 +1145,7 @@ mod tests {
             .await
             .expect("worker must stop")
             .expect("worker task");
+        drop(hub_db);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

@@ -46,7 +46,7 @@ use crate::podman::{
 use crate::state::{self, UpdateState};
 
 /// Asset name the release workflow uploads for the Linux x86_64 server
-/// binary (see .github/workflows/release.yml).
+/// binary (see .gitea/workflows/release.yml).
 pub const SERVER_BINARY_ASSET: &str = "activity-server-linux-x86_64";
 /// Health endpoint on the hub host.
 pub const HEALTH_PATH: &str = "/health";
