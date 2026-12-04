@@ -21,8 +21,10 @@
 //!   hardware LEDs cannot be suppressed legitimately (ADR rev 4); no work
 //!   is spent on hiding them.
 //! - **Retention**: rolling budget, oldest-first, default 60 days / 10 GB
-//!   (`audio.max_age_days` / `audio.max_total_mb`), swept hourly. Files
-//!   whose `media` index row is not yet synced are never pruned (ADR
+//!   (`audio.max_age_days` / `audio.max_total_mb`), swept hourly - the same
+//!   hourly sweep rolls `media/video/` under `video.max_age_days` /
+//!   `video.max_total_mb` (#77; empty until the v0.3.0 recorder ships).
+//!   Files whose `media` index row is not yet synced are never pruned (ADR
 //!   rev 5); stale `*.part` crash leftovers are removed after a day.
 //! - Files are local-first under `{data_dir}/media/audio/` and sync to the
 //!   WSL hub within v0.1 (#18: file first, index row after). The data dir
