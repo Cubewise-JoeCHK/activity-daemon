@@ -75,7 +75,7 @@ pub fn run(
     data_dir: &Path,
     shutdown: &AtomicBool,
 ) -> crate::Result<()> {
-    let client = UreqClient::new();
+    let client = UreqClient::with_media_timeout(settings.media_upload_timeout());
     run_with_client(&client, settings, db, data_dir, shutdown)
 }
 
