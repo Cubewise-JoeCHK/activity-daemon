@@ -22,7 +22,12 @@ Windows client (plain exe, issue #7)                WSL hub (podman container)
   referencing index row. No verified upload, a checksum mismatch, or a
   rejected row keeps the file untouched, so an unsynced row can never lose
   its file. The rolling budgets (issue #5/#6) are a backstop for
-  hub-unreachable periods only.
+  hub-unreachable periods only. Media kinds: `frames` (screen JPEGs, #5),
+  `audio` (WAV fallback recordings, #6) and `video` (meeting MP4s, #76 -
+  the biggest files; the sync path is kind-agnostic, and one media PUT gets
+  its own whole-request ceiling `media_upload_timeout_s`, default 1800 s,
+  so a 1-2 GB video is never cut off by the general request timeout,
+  issue #78).
 - The hub is the **archive**: raw media stays hot for 365 days as monthly
   tar.zst bundles, then moves to the permanent MinIO tier; event rows stay
   in the central SQLite store indefinitely.
@@ -183,11 +188,13 @@ the hub (a typo must not silently run with different settings).
 
 ## Server config: `[retention]` (issue #38)
 
-Finished months of raw screen frames and meeting audio are bundled into
-`bundles/<YYYY-MM>.tar.zst` next to `media/` once they age beyond the hot
-window; that month's raw files are deleted only after the bundle verifies.
-Events in SQLite, transcripts and summaries are exempt - retention only
-ever touches `media/frames/...` and `media/audio/...`. Disabled by default:
+Finished months of raw media - screen frames, meeting audio and meeting
+video (video added by #79) - are bundled into `bundles/<YYYY-MM>.tar.zst`
+next to `media/` once they age beyond the hot window; that month's raw
+files are deleted only after the bundle verifies. Events in SQLite,
+transcripts and summaries are exempt - retention only ever touches
+`media/frames/...`, `media/audio/...` and `media/video/...`. Disabled by
+default:
 
 ```toml
 [retention]
@@ -277,7 +284,7 @@ mc admin policy attach ...            # scoped key per /opt/minio/policies/ conv
   (`version` feeds the hub updater, issue #32)
 - `GET /api/retention` -> retention stats (issues #38/#39, read-only, open
   per the `/api` precedent): `{"enabled", "hot_days", "hot_bytes":
-  {"frames", "audio"}, "bundle_count", "bundle_bytes", "months_pending":
+  {"frames", "audio", "video"}, "bundle_count", "bundle_bytes", "months_pending":
   [{"month", "files", "bytes"}], "next_action", "bundles": [{"month",
   "bytes", "tier" ("hot"|"minio")}], "minio": {"enabled", "endpoint",
   "bucket", "prefix", "secure", "moved_months", "moved_bytes",
@@ -319,7 +326,11 @@ auto_update = true
 
 `activity-sync` derives its settings from that section
 (`SyncSettings::from_config`): `server_url`, `device_name`, plus defaults
-`interval_s = 30` (forwarder round cadence) and `batch_size = 500`. The
+`interval_s = 30` (forwarder round cadence), `batch_size = 500` and
+`media_upload_timeout_s = 1800` (whole-request ceiling for one media PUT -
+a 1-2 GB meeting video over a ~5 MB/s tailnet link takes roughly 200-400 s,
+so large uploads are not bound by the general request timeout; issue #78).
+The
 daemon binary (#7) runs `activity_sync::run(&settings, &db, &data_dir,
 &shutdown)` on a worker thread and flips the `AtomicBool` on shutdown.
 
@@ -345,9 +356,12 @@ curl -s http://activity-hub:8080/ingest/events \
   rejected row keeps its file and retries. During an outage nothing is
   deleted until the rolling budgets bite - at current capture rates roughly
   26 days of frames accumulate before eviction begins; the budgets are the
-  outage backstop. Audio retention additionally spares not-yet-synced files
-  (ADR rev 5). A media row whose file is missing is skipped and retried
-  later - it is never posted and never marked synced.
+  outage backstop. Audio and video retention additionally spare
+  not-yet-synced files (ADR rev 5; #77) - a long outage keeps accumulating
+  unsynced meeting MP4s on the device (kept by design; the space exception
+  on limited disks, the hard-cap follow-up is parked). A media row whose
+  file is missing is skipped and retried later - it is never posted and
+  never marked synced.
 - Rejected events (server-side 4xx with reasons) stay unsynced and are
   logged each round - nothing is silently dropped; a poison row shows up in
   the client log and can be fixed or removed manually.

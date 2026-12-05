@@ -197,9 +197,10 @@ max_age_days = {screen_days}
 max_total_mb = {screen_mb}
 
 [audio]
-# Global hotkey that toggles manual (mic-only) recording.
+# Global hotkey that toggles manual meeting recording (screen + mic video;
+# WAV fallback when the encoder is unavailable).
 hotkey = "{hotkey}"
-# Conferencing apps that may auto-trigger recording (mic + loopback) while
+# Conferencing apps that may auto-trigger recording (screen + audio) while
 # they hold an active audio session.
 process_list = [{processes}]
 # Seconds a meeting keeps recording after the conferencing session ends.

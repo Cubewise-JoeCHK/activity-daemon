@@ -6,9 +6,9 @@
 //! - A message-only window + `Shell_NotifyIconW` on a dedicated thread with
 //!   its own Win32 message loop (the `windows` crate; no new dependencies).
 //! - Tooltip = version + health: `activity-daemon v0.1.2: active` /
-//!   `recording` (the latest `meeting-audio` event says a recording is
-//!   running) / `heartbeat stale` (no or stale heartbeat file - refreshed
-//!   every second).
+//!   `recording` (the newest `meeting-video` or legacy `meeting-audio`
+//!   event within 7 days says a recording is running) / `heartbeat stale`
+//!   (no or stale heartbeat file - refreshed every second).
 //! - Icon = the same health as a color, from the repo icon set (issue #35):
 //!   the eye's pupil is teal when active, red when recording, amber when
 //!   the heartbeat is stale (assets/README.md). The taskbar theme picks the
@@ -26,7 +26,7 @@
 //!   take the daemon down (spawn failures are logged and skipped).
 //!
 //! Pure logic ([`TrayState`], [`tray_state`], [`tray_tooltip`],
-//! [`latest_meeting_audio_is_recording`], the embedded PNG set and its
+//! [`latest_meeting_is_recording`], the embedded PNG set and its
 //! helpers) is cfg-free and unit-tested on every platform; every Win32 call
 //! is cfg(windows) so the ubuntu CI leg stays green.
 
@@ -62,7 +62,8 @@ pub fn take_update_request() -> bool {
 pub enum TrayState {
     /// Running normally, no recording active.
     Active,
-    /// A meeting recording is running (latest `meeting-audio` = `start`).
+    /// A meeting recording is running (the newest `meeting-video` /
+    /// legacy `meeting-audio` event = `start`).
     Recording,
     /// No heartbeat file, or it is older than the staleness threshold.
     HeartbeatStale,
@@ -99,16 +100,29 @@ pub fn tray_tooltip(state: TrayState, version: &str) -> String {
     format!("activity-daemon v{version}: {label}")
 }
 
-/// Whether the latest `meeting-audio` event (events ordered oldest-first,
-/// as `query_events` returns them) says a recording is running: the newest
-/// event's `state` is `start`. Malformed payloads are skipped.
+/// Whether a meeting recording is running: the newest `state`-carrying
+/// event across the meeting buckets - `meeting-video` (video sessions,
+/// #76) and the legacy `meeting-audio` (WAV fallback / pre-v0.3.0 data) -
+/// says `start`. Events may arrive in any order (the callers merge one
+/// oldest-first query per bucket); ordering is by parsed timestamp so a
+/// mixed-offset window still compares as instants. Malformed payloads and
+/// unparseable timestamps are skipped.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn latest_meeting_audio_is_recording(events: &[Event]) -> bool {
-    events
+pub fn latest_meeting_is_recording(events: &[Event]) -> bool {
+    let mut decided: Vec<(chrono::DateTime<chrono::FixedOffset>, bool)> = events
         .iter()
-        .filter_map(|event| event.data.get("state").and_then(|s| s.as_str()))
-        .next_back()
-        .is_some_and(|state| state == "start")
+        .filter(|event| {
+            event.bucket == watcher_audio::events::BUCKET_MEETING_VIDEO
+                || event.bucket == watcher_audio::events::BUCKET_MEETING_AUDIO
+        })
+        .filter_map(|event| {
+            let timestamp = chrono::DateTime::parse_from_rfc3339(&event.timestamp).ok()?;
+            let state = event.data.get("state")?.as_str()?;
+            Some((timestamp, state == "start"))
+        })
+        .collect();
+    decided.sort_by_key(|(timestamp, _)| *timestamp);
+    decided.pop().is_some_and(|(_, recording)| recording)
 }
 
 /// The dashboard URL the tray opens, derived from `[sync] server_url` (the
@@ -352,11 +366,10 @@ mod win_impl {
     };
 
     use super::{
-        latest_meeting_audio_is_recording, nearest_tray_size, state_index, tray_state,
-        tray_tooltip, MenuCommand, TrayCtx, TrayState, MENU_OPEN_DASHBOARD, MENU_QUIT,
-        MENU_UPDATE_NOW, TIMER_ID, TIMER_INTERVAL_MS, TRAY_CTX, TRAY_HWND, TRAY_ICON_ID,
-        TRAY_PNG_DARK, TRAY_PNG_LIGHT, TRAY_SIZES, TRAY_UPDATE_REQUEST, TRAY_VERSION,
-        WM_TRAY_CALLBACK, WM_TRAY_TEARDOWN,
+        latest_meeting_is_recording, nearest_tray_size, state_index, tray_state, tray_tooltip,
+        MenuCommand, TrayCtx, TrayState, MENU_OPEN_DASHBOARD, MENU_QUIT, MENU_UPDATE_NOW, TIMER_ID,
+        TIMER_INTERVAL_MS, TRAY_CTX, TRAY_HWND, TRAY_ICON_ID, TRAY_PNG_DARK, TRAY_PNG_LIGHT,
+        TRAY_SIZES, TRAY_UPDATE_REQUEST, TRAY_VERSION, WM_TRAY_CALLBACK, WM_TRAY_TEARDOWN,
     };
     use crate::heartbeat::{self, HeartbeatState};
     use crate::usage_log;
@@ -811,10 +824,11 @@ mod win_impl {
         }
     }
 
-    /// Current health: recording (latest meeting-audio event = start) beats
-    /// a stale heartbeat; both beat `active`. A missing heartbeat file also
-    /// reads as stale - inside a running daemon that means the heartbeat
-    /// writer died, which is exactly the stale condition.
+    /// Current health: recording (the newest meeting-video / legacy
+    /// meeting-audio event = start) beats a stale heartbeat; both beat
+    /// `active`. A missing heartbeat file also reads as stale - inside a
+    /// running daemon that means the heartbeat writer died, which is
+    /// exactly the stale condition.
     fn current_tray_state(ctx: &TrayCtx) -> TrayState {
         let recording = ctx.db.as_ref().map(latest_recording_now).unwrap_or(false);
         let stale = matches!(
@@ -824,19 +838,24 @@ mod win_impl {
         tray_state(recording, stale)
     }
 
-    /// Latest `meeting-audio` state within the last week (one small query
-    /// per second is negligible next to the watchers' own cadence).
+    /// Newest meeting-span state within the last week across the two
+    /// meeting buckets - `meeting-video` (video sessions) and the legacy
+    /// `meeting-audio` (WAV fallback / old data). Two small queries per
+    /// second are negligible next to the watchers' own cadence; a failing
+    /// bucket degrades to the other one, both failing reads as idle.
     fn latest_recording_now(db: &Db) -> bool {
         let from =
             (Local::now() - chrono::Duration::days(7)).to_rfc3339_opts(SecondsFormat::Secs, false);
-        match db.query_events(
+        let mut events = Vec::new();
+        for bucket in [
+            watcher_audio::events::BUCKET_MEETING_VIDEO,
             watcher_audio::events::BUCKET_MEETING_AUDIO,
-            Some(&from),
-            None,
-        ) {
-            Ok(events) => latest_meeting_audio_is_recording(&events),
-            Err(_) => false,
+        ] {
+            if let Ok(bucket_events) = db.query_events(bucket, Some(&from), None) {
+                events.extend(bucket_events);
+            }
         }
+        latest_meeting_is_recording(&events)
     }
 
     /// Open the tray's own Db connection with the same short retry loop the
@@ -879,14 +898,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn meeting_event(state: &str) -> Event {
+    fn meeting_event(bucket: &str, state: &str, timestamp: &str) -> Event {
         Event {
-            bucket: "meeting-audio".to_string(),
-            timestamp: "2026-11-04T09:14:32+08:00".to_string(),
+            bucket: bucket.to_string(),
+            timestamp: timestamp.to_string(),
             duration_s: 0.0,
             data: json!({"state": state, "trigger": "manual"}),
             device: "dev-laptop".to_string(),
         }
+    }
+
+    /// Legacy-bucket event at the shared default timestamp (insertion order
+    /// decides ties, like the production stable sort).
+    fn audio_event(state: &str) -> Event {
+        meeting_event("meeting-audio", state, "2026-11-04T09:14:32+08:00")
     }
 
     #[test]
@@ -927,33 +952,33 @@ mod tests {
     }
 
     #[test]
-    fn latest_meeting_audio_event_decides_recording() {
-        assert!(!latest_meeting_audio_is_recording(&[]));
+    fn latest_meeting_event_decides_recording() {
+        assert!(!latest_meeting_is_recording(&[]));
 
-        assert!(latest_meeting_audio_is_recording(&[meeting_event("start")]));
-        assert!(!latest_meeting_audio_is_recording(&[meeting_event("stop")]));
-        assert!(latest_meeting_audio_is_recording(&[
-            meeting_event("start"),
-            meeting_event("stop"),
-            meeting_event("start"),
+        assert!(latest_meeting_is_recording(&[audio_event("start")]));
+        assert!(!latest_meeting_is_recording(&[audio_event("stop")]));
+        assert!(latest_meeting_is_recording(&[
+            audio_event("start"),
+            audio_event("stop"),
+            audio_event("start"),
         ]));
-        assert!(!latest_meeting_audio_is_recording(&[
-            meeting_event("start"),
-            meeting_event("stop"),
+        assert!(!latest_meeting_is_recording(&[
+            audio_event("start"),
+            audio_event("stop"),
         ]));
 
         // Events without a parseable `state` are skipped; the newest event
         // that carries one decides.
-        let mut no_state = meeting_event("start");
+        let mut no_state = audio_event("start");
         no_state.data = json!({"trigger": "manual"});
-        assert!(!latest_meeting_audio_is_recording(&[
+        assert!(!latest_meeting_is_recording(&[
             no_state.clone(),
-            meeting_event("stop"),
+            audio_event("stop"),
         ]));
-        assert!(latest_meeting_audio_is_recording(&[
-            meeting_event("stop"),
+        assert!(latest_meeting_is_recording(&[
+            audio_event("stop"),
             no_state.clone(),
-            meeting_event("start"),
+            audio_event("start"),
         ]));
         let garbage = Event {
             bucket: "meeting-audio".to_string(),
@@ -962,9 +987,55 @@ mod tests {
             data: json!("not-an-object"),
             device: "dev-laptop".to_string(),
         };
-        assert!(latest_meeting_audio_is_recording(&[
-            meeting_event("start"),
+        assert!(latest_meeting_is_recording(&[
+            audio_event("start"),
             garbage
+        ]));
+    }
+
+    #[test]
+    fn video_and_legacy_audio_buckets_decide_together() {
+        // A pure video session (the v0.3.0 default) reads as recording -
+        // the regression this test pins: video events never land in
+        // `meeting-audio`, so a video-only window must light the tray up.
+        assert!(latest_meeting_is_recording(&[meeting_event(
+            "meeting-video",
+            "start",
+            "2026-12-05T09:00:00+08:00"
+        )]));
+
+        // Slice order does not matter: the newest timestamp decides, even
+        // when the legacy bucket's event sits first in the merged slice.
+        assert!(latest_meeting_is_recording(&[
+            meeting_event("meeting-audio", "start", "2026-12-05T09:30:00+08:00"),
+            meeting_event("meeting-video", "stop", "2026-12-05T09:00:00+08:00"),
+        ]));
+        // A newer stop ends the recording regardless of which bucket it
+        // landed in.
+        assert!(!latest_meeting_is_recording(&[
+            meeting_event("meeting-video", "start", "2026-12-05T09:00:00+08:00"),
+            meeting_event("meeting-audio", "stop", "2026-12-05T09:30:00+08:00"),
+        ]));
+
+        // Mixed offsets compare as instants, not strings.
+        assert!(latest_meeting_is_recording(&[
+            // 09:00+08 - lexicographically "later", temporally earlier.
+            meeting_event("meeting-video", "stop", "2026-12-05T01:00:00Z"),
+            meeting_event("meeting-audio", "start", "2026-12-05T09:30:00+08:00"),
+        ]));
+
+        // Events outside the meeting buckets never decide: the newest
+        // meeting-span event (here the video `start`) wins even when a
+        // newer foreign event exists.
+        assert!(latest_meeting_is_recording(&[
+            meeting_event("meeting-video", "start", "2026-12-05T09:00:00+08:00"),
+            meeting_event("usage", "start", "2026-12-05T10:00:00+08:00"),
+        ]));
+
+        // Unparseable timestamps are skipped like malformed payloads.
+        assert!(latest_meeting_is_recording(&[
+            meeting_event("meeting-audio", "start", "2026-12-05T09:00:00+08:00"),
+            meeting_event("meeting-video", "stop", "not-a-timestamp"),
         ]));
     }
 
