@@ -103,8 +103,7 @@ pub struct StatusReport {
     pub db_bytes: u64,
     pub frames: MediaUsage,
     pub audio: MediaUsage,
-    /// Meeting video usage vs its budget (#77; the tree is empty until the
-    /// v0.3.0 recorder ships).
+    /// Meeting video usage vs its budget (#77).
     pub video: MediaUsage,
     /// Hub media retention stats (issue #38); absent when the hub is
     /// unreachable or predates #38.

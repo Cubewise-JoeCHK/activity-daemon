@@ -47,7 +47,8 @@
 //! # FILE CONTRACT: `{data_dir}/record.json` (for issue #7, the CLI)
 //!
 //! `watcher-audio` polls **`{data_dir}/record.json` every 500 ms**. To
-//! toggle a manual (mic-only) recording without the hotkey, write:
+//! toggle a manual recording (screen + mic video; WAV fallback) without
+//! the hotkey, write:
 //!
 //! ```json
 //! {"action": "start", "trigger": "cli"}
@@ -59,8 +60,8 @@
 //! - The watcher **consumes (deletes) the file** once read: file gone =
 //!   command accepted.
 //! - `start` while already recording and `stop` while idle are no-ops (the
-//!   file is still consumed; state is visible via the `meeting-audio`
-//!   bucket in the DB).
+//!   file is still consumed; state is visible via the `meeting-video` /
+//!   `meeting-audio` buckets in the DB).
 //! - A malformed file is renamed to `record.json.invalid` for diagnosis.
 //! - CLI writes must be atomic: write `record.json.tmp`, then rename to
 //!   `record.json`.
