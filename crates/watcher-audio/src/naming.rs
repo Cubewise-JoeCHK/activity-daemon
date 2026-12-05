@@ -1,6 +1,8 @@
 //! File naming and layout for recordings (ADR #16: media lives under
 //! `media/<kind>/<YYYY>/<MM>/<DD>/`, so audio goes to
-//! `{data_dir}/media/audio/<YYYY>/<MM>/<DD>/<start_ts>_<trigger>_<stream>.wav`).
+//! `{data_dir}/media/audio/<YYYY>/<MM>/<DD>/<start_ts>_<trigger>_<stream>.wav`
+//! and meeting video (#76) to
+//! `{data_dir}/media/video/<YYYY>/<MM>/<DD>/<start_ts>_<trigger>_video.mp4`).
 //!
 //! Pure and cross-platform; unit-tested everywhere.
 
@@ -78,14 +80,23 @@ pub fn base_path(media_root: &Path, start_local: &DateTime<Local>, trigger: &Tri
     ))
 }
 
-/// Final file path for one stream of a recording:
-/// `<base>_<mic|loopback>.wav`.
+/// Final file path for one audio stream of a recording:
+/// `<base>_<mic|loopback>.wav` (WAV fallback path, #76).
 pub fn stream_file(base: &Path, stream: StreamKind) -> PathBuf {
     let name = base
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     base.with_file_name(format!("{name}_{}.wav", stream.label()))
+}
+
+/// Final MP4 path of a video recording: `<video_base>_video.mp4` (#76).
+pub fn video_file(video_base: &Path) -> PathBuf {
+    let name = video_base
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    video_base.with_file_name(format!("{name}_video.mp4"))
 }
 
 /// The in-progress twin of a final file: `<final>.part`.
@@ -159,6 +170,22 @@ mod tests {
         assert_eq!(
             stream_file(&base_auto, StreamKind::Loopback),
             Path::new("/data/media/audio/2026/11/04/20261104T091432_auto_zoom_loopback.wav")
+        );
+    }
+
+    #[test]
+    fn video_file_matches_issue_76_pattern() {
+        let root = Path::new("/data/media/video");
+        let start = ts(2026, 12, 5, 9, 14, 32);
+        let base = base_path(root, &start, &Trigger::Manual);
+        assert_eq!(
+            video_file(&base),
+            Path::new("/data/media/video/2026/12/05/20261205T091432_manual_video.mp4")
+        );
+        let base_auto = base_path(root, &start, &Trigger::Auto("ms-teams.exe".into()));
+        assert_eq!(
+            video_file(&base_auto),
+            Path::new("/data/media/video/2026/12/05/20261205T091432_auto_ms-teams_video.mp4")
         );
     }
 

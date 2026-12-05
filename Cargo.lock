@@ -2686,6 +2686,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "wasapi",
+ "watcher-video",
  "windows",
 ]
 

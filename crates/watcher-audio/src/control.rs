@@ -2,7 +2,7 @@
 //!
 //! # FILE CONTRACT - `activity-daemon record start|stop` (issue #7)
 //!
-//! To start or stop a manual (mic-only) recording without a hotkey, the CLI
+//! To start or stop a manual recording without a hotkey, the CLI
 //! writes a single JSON file:
 //!
 //! ```text
@@ -24,7 +24,7 @@
 //!   accepted.
 //! - `start` while already recording is a **no-op** (no double start), but
 //!   the file is still consumed. Callers can check recording state by
-//!   watching the `meeting-audio` bucket in the DB.
+//!   watching the `meeting-video`/`meeting-audio` buckets in the DB.
 //! - `stop` while idle is a no-op; the file is consumed.
 //! - A malformed file is renamed to `record.json.invalid` (not deleted) so
 //!   the mistake stays diagnosable, and the watcher moves on.

@@ -3,8 +3,19 @@
 //!
 //! # Design contract (ADR #16 revisions 4 and 4 addendum)
 //!
-//! - **Manual trigger** records the **microphone only** (in-person
-//!   meetings). Two channels feed it:
+//! - **Recordings are video since #76**: every session (manual or auto)
+//!   records primary-screen frames (`video.fps`) + mic/loopback audio
+//!   into **one MP4** per meeting through the `watcher-video` sink
+//!   (#75): `{data_dir}/media/video/<YYYY>/<MM>/<DD>/<start_ts>_<trigger>_video.mp4`
+//!   (H.264 + AAC). If the screen capture or the video encoder cannot
+//!   open, or fails mid-session, the session **automatically falls back
+//!   to the audio-only WAV path** (below) and the fallback is logged
+//!   loudly. No WAV files are written when video succeeds.
+//! - **Manual trigger**: hotkey or CLI; records mic + best-effort system
+//!   loopback (in-person meetings get mic only in practice; online
+//!   meetings recorded by hand get remote voices when the loopback is
+//!   available - ADR rev 4). A missing/failed loopback never fails the
+//!   recording. Two channels feed it:
 //!   1. the global hotkey from `audio.hotkey` (core default
 //!      `ctrl+shift+alt+m`; syntax `ctrl+shift+alt+m` / `Ctrl+Alt+M`,
 //!      keys a-z, 0-9, f1-f24),
@@ -15,7 +26,7 @@
 //!   (remote voices arrive via the speakers). Preferred detection is WASAPI
 //!   per-app session enumeration; a process-running check is the fallback.
 //!   Which mode is active is logged at startup and on every mode change,
-//!   and recorded in `meeting-audio` start events (`detect_mode`).
+//!   and recorded in the session start events (`detect_mode`).
 //! - **No visible UI ever**: no windows, no tray; the watcher logs only to
 //!   `{data_dir}/logs/audio.log`. The Windows mic-in-use indicator and
 //!   hardware LEDs cannot be suppressed legitimately (ADR rev 4); no work
@@ -62,14 +73,18 @@
 //!
 //! # Files and events
 //!
-//! - Recordings: `{data_dir}/media/audio/<YYYY>/<MM>/<DD>/<start_ts>_<trigger>_<mic|loopback>.wav`,
-//!   16-bit PCM, 48 kHz, mono (mic) / stereo (loopback), written to a
-//!   `.part` file and atomically renamed on finish.
+//! - Video recordings (default): `{data_dir}/media/video/<YYYY>/<MM>/<DD>/<start_ts>_<trigger>_video.mp4`,
+//!   written to a `.part` file and atomically renamed on finish.
+//! - WAV fallback recordings: `{data_dir}/media/audio/<YYYY>/<MM>/<DD>/<start_ts>_<trigger>_<mic|loopback>.wav`,
+//!   16-bit PCM, 48 kHz, mono (mic) / stereo (loopback), same `.part`
+//!   semantics.
 //! - `media` bucket index row per finished file:
-//!   `{kind:"audio", path, bytes, sha16, producer:"watcher-audio"}`
+//!   `{kind:"audio"|"video", path, bytes, sha16, producer:"watcher-audio"}`
 //!   (`path` is relative to the data dir; `sha16` = first 16 hex chars of
 //!   the file's SHA-256).
-//! - `meeting-audio` bucket events for the timesheet (v0.2):
+//! - Session events for the timesheet (v0.2), start/stop always paired in
+//!   one bucket: `meeting-video` for video sessions (#76), `meeting-audio`
+//!   for WAV-fallback sessions:
 //!   `{state:"start"|"stop", trigger, source, process, detect_mode}`.
 //!
 //! # Daemon usage
@@ -117,13 +132,18 @@ mod win_capture;
 pub mod win_detector;
 #[cfg(windows)]
 mod win_hotkey;
+#[cfg(windows)]
+mod win_screen;
 
 pub use daemon::{
     grace_stop_s, resolve_data_dir, run, DEFAULT_GRACE_STOP_S, ENV_DATA_DIR, ENV_GRACE_STOP_S,
 };
 pub use detect::{ConferenceHit, ConferenceWatcher, DetectionMode};
 pub use machine::{ActiveRecording, Source, StopReason, Transition, Trigger, TriggerMachine};
-pub use recording::{CaptureCommand, FinalizedFile, FinishedRecording, StartSpec, StreamKind};
+pub use recording::{
+    CaptureCommand, FinalizedFile, FinishedRecording, RecordMode, StartSpec, StreamKind,
+    WorkerMessage,
+};
 pub use retention::{FileInfo, RetentionBudget, MB_BYTES};
 pub use sink::{AudioSink, FakeSink, WavSink};
 
