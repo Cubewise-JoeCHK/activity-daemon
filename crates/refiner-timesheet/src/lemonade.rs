@@ -1,5 +1,5 @@
 //! Lemonade client (issue #43): OpenAI-compatible chat completions with a
-//! vision-capable model (default `Qwen3.6-35B-A3B-MTP-GGUF` + mmproj,
+//! vision-capable model (default `Qwen4-35B-A3B-GGUF` + mmproj,
 //! images as base64 data URLs in message content parts), running on the
 //! owner's machine and reached from the hub over the tailnet.
 //!

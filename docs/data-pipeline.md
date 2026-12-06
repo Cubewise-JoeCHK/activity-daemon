@@ -33,7 +33,7 @@ new frame -> sampling -> Lemonade analysis -> question queue
 - **Inference runtime**: Lemonade Server v11.9 on the owner's Windows
   machine (AMD Ryzen AI MAX+ 395, Radeon 8060S) - OpenAI-compatible API on
   port 11434, vision-capable model already loaded and pinned (default
-  `Qwen3.6-35B-A3B-MTP-GGUF` + mmproj). The hub calls it over Tailscale;
+  `Qwen4-35B-A3B-GGUF` + mmproj). The hub calls it over Tailscale;
   nothing leaves the tailnet. Why inference is off the hub: the Windows box
   is the only GPU in the tailnet, and the frames are already on the hub for
   the pipeline to orchestrate.

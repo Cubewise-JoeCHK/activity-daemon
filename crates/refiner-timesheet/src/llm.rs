@@ -262,8 +262,8 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "prompt");
 
-        let body = build_request_body("prompt", " Qwen3.6-35B ");
-        assert_eq!(body["model"], "Qwen3.6-35B");
+        let body = build_request_body("prompt", " Qwen4-35B ");
+        assert_eq!(body["model"], "Qwen4-35B");
     }
 
     #[test]

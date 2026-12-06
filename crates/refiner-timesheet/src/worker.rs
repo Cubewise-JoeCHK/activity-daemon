@@ -487,7 +487,7 @@ fn hand_off_low_confidence(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DEFAULT_DEVICE_NAME;
+    use crate::config::{DEFAULT_DEVICE_NAME, DEFAULT_LEMONADE_MODEL};
     use crate::lemonade::LemonadeError;
     use activity_core::BUCKET_MEDIA;
     use axum::extract::State;
@@ -698,7 +698,7 @@ mod tests {
         assert_eq!(event.data["category"], "Consulting");
         assert_eq!(event.data["confidence"], 0.9);
         assert_eq!(event.data["evidence"], "IDE visible");
-        assert_eq!(event.data["model"], "Qwen3.6-35B-A3B-MTP-GGUF");
+        assert_eq!(event.data["model"], DEFAULT_LEMONADE_MODEL);
         assert_eq!(event.data["sampled"], true);
 
         // the durable cursor moved with the work
