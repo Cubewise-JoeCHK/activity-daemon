@@ -1038,6 +1038,10 @@ mod tests {
 
     // ------------------------------------------------------- worker loop
 
+    /// Shutdown joins the worker before cleanup; the hub connection is
+    /// closed explicitly for the same reason - SQLite's Windows VFS holds
+    /// db/wal/shm open without FILE_SHARE_DELETE, so one live handle turns
+    /// `remove_dir_all` into a sharing violation (issue #95).
     #[tokio::test]
     async fn run_worker_processes_arrivals_and_stops_on_shutdown() {
         let dir = temp_dir("loop");
@@ -1086,6 +1090,7 @@ mod tests {
             .await
             .expect("worker must stop on shutdown")
             .expect("worker task");
+        drop(hub_db);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -1093,6 +1098,10 @@ mod tests {
     /// (the mock stalls 3 s), a read on a second connection - the hub
     /// API's view - answers immediately. The old shared-mutex design made
     /// hub reads wait out the whole pass behind that call.
+    ///
+    /// As in the shutdown test, the hub connection is closed before the
+    /// temp dir is removed: SQLite's Windows VFS holds db/wal/shm open
+    /// without FILE_SHARE_DELETE (issue #95).
     #[tokio::test]
     async fn hub_reads_are_not_blocked_while_an_analysis_is_in_flight() {
         let dir = temp_dir("nolock");
@@ -1144,6 +1153,7 @@ mod tests {
             .await
             .expect("worker must stop")
             .expect("worker task");
+        drop(hub_db);
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
