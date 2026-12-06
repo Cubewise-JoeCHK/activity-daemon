@@ -26,6 +26,9 @@
 //!   session and still attach to it) feeds that vote;
 //!   `daily_question_cap` (issues #64/#67: at most this many grey-stretch
 //!   questions per day, beyond it one aggregate summary question);
+//!   `daily_compile` (issue #99: the resident task compiles yesterday at
+//!   server start and then daily at 00:15 hub-local, skipping days that
+//!   already have drafts);
 //! - the month-end export (issue #46): `vocab_path` overrides the embedded
 //!   Cubewise template vocabulary;
 //! - `active_projects` (issue #69): the owner's ACTIVE PROJECTS shortlist -
@@ -120,6 +123,12 @@ pub struct TimesheetConfig {
     /// beyond the cap the remaining stretches fold into one aggregate
     /// summary question.
     pub daily_question_cap: u32,
+    /// Issue #99: the resident daily compile task is on - compile yesterday
+    /// (hub-local) once at server start, then daily at 00:15 hub-local.
+    /// A day that already has drafts is never touched; `false` schedules
+    /// nothing (regeneration stays the manual `POST /api/timesheet/draft`
+    /// path).
+    pub daily_compile: bool,
     /// Owner writing style (issue #53).
     pub style: StyleConfig,
     /// Owner ACTIVE PROJECTS shortlist (issue #69): exact project strings
@@ -228,6 +237,7 @@ impl Default for TimesheetConfig {
             classify_window_s: 600,
             segment_gap_s: 300,
             daily_question_cap: 5,
+            daily_compile: true,
             style: StyleConfig::default(),
             active_projects: Vec::new(),
         }
@@ -396,6 +406,19 @@ mod tests {
             .expect("parse without segment keys");
         assert_eq!(untouched.segment_gap_s, 300);
         assert_eq!(untouched.daily_question_cap, 5);
+    }
+
+    #[test]
+    fn daily_compile_defaults_on_and_parses_off() {
+        // issue #99: the scheduled daily compile is on by default; the
+        // single switch turns it off - there is no time-of-day key.
+        assert!(TimesheetConfig::default().daily_compile);
+        let off = TimesheetConfig::from_toml_str("[timesheet]\ndaily_compile = false\n")
+            .expect("parse daily_compile = false");
+        assert!(!off.daily_compile);
+        let untouched = TimesheetConfig::from_toml_str("[timesheet]\nmax_block_min = 90\n")
+            .expect("parse without daily_compile");
+        assert!(untouched.daily_compile);
     }
 
     #[test]

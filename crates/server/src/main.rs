@@ -16,15 +16,22 @@
 //! Flags: `--version` (print and exit), `--dry-run` (print the retention
 //! action plan for the store and exit - nothing is written or deleted,
 //! works whether or not retention is enabled).
+//!
+//! Resident tasks: the retention sweeper (issue #38, `[retention]`), the
+//! timesheet frame-analysis worker (issue #43, `[timesheet] enabled`) and
+//! the scheduled daily compile (issue #99, `[timesheet] daily_compile`) -
+//! the latter compiles yesterday's itinerary draft at startup and then
+//! daily at 00:15 hub-local, skipping days that already have drafts.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Local, NaiveDate, NaiveTime};
 use refiner_timesheet::WorkerContext;
 use server::minio::{self, MinioTier};
 use server::retention::{self, RetentionStore};
+use server::timesheet::{compile_yesterday_if_missing, DailyCompileOutcome};
 use server::{AppState, AuthConfig};
 
 fn env_or(name: &str, default: &str) -> String {
@@ -159,7 +166,7 @@ fn main() {
         None
     };
 
-    let app = server::build_router(state);
+    let app = server::build_router(state.clone());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -185,6 +192,20 @@ fn main() {
             tokio::spawn(retention_tick(store, server_config.retention));
         } else {
             println!("retention: disabled - raw media is never bundled or deleted");
+        }
+
+        // Scheduled daily compile (issue #99): compile yesterday through
+        // the manual draft-compile path once now, then daily at 00:15
+        // hub-local. On by default; a day that already has drafts is never
+        // touched, a failed pass retries on the next tick.
+        if server_config.timesheet.daily_compile {
+            println!(
+                "timesheet daily compile: enabled - compiling yesterday at startup, \
+                 then daily at 00:15 (hub-local)"
+            );
+            tokio::spawn(daily_compile_tick(state.clone()));
+        } else {
+            println!("timesheet daily compile: disabled ([timesheet] daily_compile = false)");
         }
 
         let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -266,6 +287,70 @@ async fn retention_tick(store: RetentionStore, cfg: retention::RetentionConfig) 
     }
 }
 
+/// Scheduled daily compile (issue #99): one catch-up pass at startup
+/// (yesterday only - backfill is pilot issue #49's job), then every day at
+/// 00:15 hub-local. Each pass runs the manual draft-compile path
+/// (`compile_yesterday_if_missing`) and only fills a day that has no
+/// drafts; regeneration stays the manual `POST /api/timesheet/draft`.
+/// Fail-soft: a failed pass is logged and the next tick retries - the
+/// task never crashes the server.
+async fn daily_compile_tick(state: AppState) {
+    run_daily_compile_pass(&state, Local::now().date_naive()).await;
+    loop {
+        tokio::time::sleep(until_next_daily_tick(Local::now())).await;
+        run_daily_compile_pass(&state, Local::now().date_naive()).await;
+    }
+}
+
+/// One pass of the scheduled compile: compile yesterday (relative to the
+/// hub-local `today`) when it has no drafts, and log the outcome.
+async fn run_daily_compile_pass(state: &AppState, today: NaiveDate) {
+    let yesterday = today.pred_opt();
+    let outcome = tokio::task::spawn_blocking({
+        let state = state.clone();
+        move || compile_yesterday_if_missing(&state, today)
+    })
+    .await;
+    let day_label = yesterday
+        .map(|day| day.to_string())
+        .unwrap_or_else(|| "yesterday".to_string());
+    match outcome {
+        Ok(Ok(DailyCompileOutcome::Compiled(drafts))) => {
+            println!("timesheet daily compile: {drafts} draft(s) stored for {day_label}");
+        }
+        Ok(Ok(DailyCompileOutcome::AlreadyHasDrafts)) => {
+            println!("timesheet daily compile: {day_label} already has drafts - skipped");
+        }
+        Ok(Err(e)) => {
+            println!("timesheet daily compile: {day_label} failed ({e}) - the next tick retries");
+        }
+        Err(e) => {
+            println!(
+                "timesheet daily compile: {day_label} pass task failed ({e}) - the next tick retries"
+            );
+        }
+    }
+}
+
+/// Duration until the next 00:15 hub-local tick: today at 00:15 when that
+/// wall-clock time is still ahead, otherwise tomorrow's 00:15. Wall-clock
+/// arithmetic (the hub zone is fixed-offset; the no-overwrite guard makes
+/// an off-by-minutes tick harmless anyway).
+fn until_next_daily_tick(now: chrono::DateTime<Local>) -> Duration {
+    let tick = NaiveTime::from_hms_opt(0, 15, 0).expect("00:15 is a valid time");
+    let mut next = now.date_naive().and_time(tick);
+    if next <= now.naive_local() {
+        next = now
+            .date_naive()
+            .succ_opt()
+            .expect("every date has a successor")
+            .and_time(tick);
+    }
+    (next - now.naive_local())
+        .to_std()
+        .expect("the next tick is strictly in the future")
+}
+
 /// Resolve when the process is asked to stop: Ctrl+C (SIGINT) everywhere,
 /// plus SIGTERM on unix - `podman stop` sends SIGTERM, so the hub update
 /// swap (issue #32) drains in-flight requests gracefully instead of
@@ -302,5 +387,52 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), shutdown_signal())
             .await
             .expect("SIGTERM must resolve the shutdown future within 10 s");
+    }
+}
+
+/// Tick-scheduling math of the daily compile (issue #99) - cross-platform,
+/// no store needed: the clock is injected as the `now` parameter.
+#[cfg(test)]
+mod daily_compile_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// Hub-local instant on `day` at `hour:min` (the same local-offset
+    /// convention as the timesheet tests, so the assertions hold on any
+    /// test box's timezone).
+    fn local_at(day: &str, hour: u32, min: u32) -> chrono::DateTime<Local> {
+        let date = NaiveDate::parse_from_str(day, "%Y-%m-%d").expect("fixture day");
+        Local
+            .from_local_datetime(&date.and_hms_opt(hour, min, 0).expect("valid time"))
+            .earliest()
+            .expect("local time resolves")
+    }
+
+    #[test]
+    fn next_tick_is_0015_today_when_still_ahead() {
+        let now = local_at("2026-11-06", 0, 0);
+        assert_eq!(until_next_daily_tick(now), Duration::from_secs(15 * 60));
+        let now = local_at("2026-11-06", 0, 14);
+        assert_eq!(until_next_daily_tick(now), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn next_tick_at_exactly_0015_targets_tomorrow() {
+        let now = local_at("2026-11-06", 0, 15);
+        assert_eq!(
+            until_next_daily_tick(now),
+            Duration::from_secs(24 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn next_tick_after_0015_targets_tomorrow() {
+        let now = local_at("2026-11-06", 12, 0);
+        assert_eq!(
+            until_next_daily_tick(now),
+            Duration::from_secs(12 * 3600 + 15 * 60)
+        );
+        let now = local_at("2026-11-06", 23, 59);
+        assert_eq!(until_next_daily_tick(now), Duration::from_secs(16 * 60));
     }
 }

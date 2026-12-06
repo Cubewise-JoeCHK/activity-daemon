@@ -110,6 +110,14 @@
 //! crate for the pipeline. It stops with the same shutdown signal as the
 //! HTTP server.
 //!
+//! Scheduled daily compile (issue #99): with `[timesheet] daily_compile`
+//! (default on), the server binary also runs a resident task that compiles
+//! yesterday's itinerary draft (hub-local) once at startup and then daily
+//! at 00:15 - through the same compile path as `POST /api/timesheet/draft`
+//! (`compile_yesterday_if_missing`). A day that already has drafts is
+//! never touched (regeneration stays the manual endpoint); a failed pass
+//! logs and retries on the next tick.
+//!
 //! Web UI (`web` module + timesheet routes): `GET /` serves the embedded
 //! Graphite UI (machine status, behaviour calendar, timesheet review -
 //! issue #47), backed by `GET /api/machines`, `GET /api/calendar` and the

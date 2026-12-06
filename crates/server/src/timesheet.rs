@@ -54,6 +54,8 @@
 //!   overlapping a `timesheet-approved` span are never re-drafted and
 //!   approved drafts are never superseded, so a
 //!   regenerate-then-reapprove loop cannot duplicate approved time.
+//!   The scheduled daily compile (issue #99) runs through this exact
+//!   path (`compile_yesterday_if_missing`), never duplicating it.
 //!
 //! Owner writing style (issue #53):
 //! - `GET /api/timesheet/style` - the owner's `[timesheet.style]` section
@@ -267,10 +269,7 @@ async fn api_post_draft(
         Ok(timesheet) => timesheet,
         Err(e) => return internal_error(e),
     };
-    let titler = select_titler(&timesheet);
-    let outcome =
-        tokio::task::spawn_blocking(move || regenerate_payload(&state, day, &titler, &timesheet))
-            .await;
+    let outcome = tokio::task::spawn_blocking(move || compile_day(&state, day, &timesheet)).await;
     match outcome {
         Ok(Ok(payload)) => json_response(StatusCode::OK, payload),
         Ok(Err(e)) => internal_error(e),
@@ -417,6 +416,73 @@ fn regenerate_payload(
     payload["questions_closed"] = json!(closed_ids.len());
     payload["superseded"] = json!(stored.superseded_ids.len());
     Ok(payload)
+}
+
+/// Compile `day` fresh with the titler the config selects: the one compile
+/// path behind `POST /api/timesheet/draft` and the scheduled daily compile
+/// (issue #99). `use_llm_titles` applies here as-is - the Lemonade titler
+/// when on (fail-soft to heuristics inside the titler), the deterministic
+/// heuristic when off.
+fn compile_day(
+    state: &AppState,
+    day: NaiveDate,
+    timesheet: &TimesheetConfig,
+) -> Result<Value, CoreError> {
+    let titler = select_titler(timesheet);
+    regenerate_payload(state, day, &titler, timesheet)
+}
+
+// ------------------------------------------- scheduled daily compile (issue #99)
+
+/// Whether `day` has current draft rows (approved or awaiting review;
+/// superseded and malformed rows are invisible - the same rule the review
+/// UI applies). The scheduled compile skips such days: it never overwrites
+/// owner-reviewed work.
+fn day_has_current_drafts(state: &AppState, day: NaiveDate) -> Result<bool, CoreError> {
+    let (from, to) = local_day_bounds(day)?;
+    let rows = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
+        db.query_event_rows_in(Some(BUCKET_TIMESHEET_DRAFT), None, Some(&from), Some(&to))?
+    };
+    Ok(rows
+        .iter()
+        .any(|row| row_in_day(row, day) && is_current_draft(row)))
+}
+
+/// What one scheduled compile attempt did (issue #99).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DailyCompileOutcome {
+    /// The day had no drafts and compiled: the number of current drafts
+    /// stored (the review payload's `status.count`).
+    Compiled(usize),
+    /// The day already had drafts; nothing was touched.
+    AlreadyHasDrafts,
+}
+
+/// One scheduled-compile attempt (issue #99): compile `today - 1`
+/// (hub-local) only when that day has no drafts yet. Never a backfill of
+/// older days (pilot issue #49 owns backfill), never an overwrite of a day
+/// that already has drafts - regeneration stays the manual
+/// `POST /api/timesheet/draft` path. The `Err` side carries storage
+/// failures: the resident task logs them and the next tick retries.
+pub fn compile_yesterday_if_missing(
+    state: &AppState,
+    today: NaiveDate,
+) -> Result<DailyCompileOutcome, CoreError> {
+    let yesterday = today
+        .pred_opt()
+        .ok_or_else(|| CoreError::Validation(format!("date {today} has no predecessor")))?;
+    if day_has_current_drafts(state, yesterday)? {
+        return Ok(DailyCompileOutcome::AlreadyHasDrafts);
+    }
+    let timesheet = state.timesheet_snapshot()?;
+    let payload = compile_day(state, yesterday, &timesheet)?;
+    Ok(DailyCompileOutcome::Compiled(
+        payload["status"]["count"].as_u64().unwrap_or(0) as usize,
+    ))
 }
 
 // ------------------------------------------------ GET /api/timesheet/questions
@@ -2922,5 +2988,138 @@ mod tests {
         // And it round-trips.
         let fetched = response_json(get_style(app).await).await;
         assert_eq!(fetched["style_prompt"], "fresh file");
+    }
+
+    // ---------------------------------- scheduled daily compile (issue #99)
+
+    /// Injected clock for the scheduled-compile tests: the fixture day
+    /// (`ISSUE60_DAY`) is yesterday of this date, so
+    /// `compile_yesterday_if_missing` targets exactly the seeded data.
+    fn issue99_today() -> NaiveDate {
+        parse_day("2026-11-07").expect("fixture today")
+    }
+
+    fn issue99_day() -> NaiveDate {
+        parse_day(ISSUE60_DAY).expect("fixture day")
+    }
+
+    /// RFC3339 stamp on `day` at `hour:min` in the LOCAL offset (the same
+    /// convention as `issue60_ts`, parameterized for out-of-scope days).
+    fn issue99_ts(day: &str, hour: u32, min: u32) -> String {
+        let date = parse_day(day).expect("fixture day");
+        Local
+            .from_local_datetime(&date.and_hms_opt(hour, min, 0).expect("valid time"))
+            .earliest()
+            .expect("local time resolves")
+            .to_rfc3339()
+    }
+
+    /// Every draft row of the fixture day (current and superseded alike),
+    /// so tests can compare before/after recompile attempts.
+    fn issue99_draft_rows(state: &AppState) -> Vec<activity_core::EventRow> {
+        let (from, to) = local_day_bounds(issue99_day()).expect("bounds");
+        let db = state.db.lock().expect("db lock");
+        db.query_event_rows_in(Some(BUCKET_TIMESHEET_DRAFT), None, Some(&from), Some(&to))
+            .expect("query drafts")
+    }
+
+    #[test]
+    fn scheduled_startup_pass_compiles_a_draftless_yesterday() {
+        let (_dir, state) = issue60_setup("issue99-startup");
+        issue60_seed(&state);
+        let outcome = compile_yesterday_if_missing(&state, issue99_today()).expect("pass succeeds");
+        assert_eq!(outcome, DailyCompileOutcome::Compiled(2));
+        assert!(
+            day_has_current_drafts(&state, issue99_day()).expect("draft check"),
+            "the startup pass stored drafts for yesterday"
+        );
+    }
+
+    #[test]
+    fn scheduled_pass_targets_yesterday_only_no_backfill() {
+        let (_dir, state) = issue60_setup("issue99-scope");
+        issue60_seed(&state);
+        // Raw data on an older day and on today itself: neither may compile
+        // (pilot issue #49 owns backfill; the task targets yesterday only).
+        {
+            let db = state.db.lock().expect("db lock");
+            for (day, hour) in [("2026-11-04", 10), ("2026-11-07", 10)] {
+                let envelope = EventEnvelope {
+                    bucket: BUCKET_WINDOW.to_string(),
+                    timestamp: issue99_ts(day, hour, 0),
+                    duration_s: 3600.0,
+                    data: json!({"app": "Code.exe", "title": "window title"}),
+                };
+                db.insert_event(&envelope, "owner-laptop").expect("insert");
+            }
+        }
+        let outcome = compile_yesterday_if_missing(&state, issue99_today()).expect("pass succeeds");
+        assert_eq!(outcome, DailyCompileOutcome::Compiled(2));
+        assert!(
+            day_has_current_drafts(&state, issue99_day()).expect("check"),
+            "yesterday compiled"
+        );
+        let older = parse_day("2026-11-04").expect("older day");
+        assert!(
+            !day_has_current_drafts(&state, older).expect("check"),
+            "older days are never backfilled"
+        );
+        assert!(
+            !day_has_current_drafts(&state, issue99_today()).expect("check"),
+            "today itself is never compiled by the task"
+        );
+    }
+
+    #[test]
+    fn scheduled_pass_never_overwrites_a_day_with_drafts() {
+        let (_dir, state) = issue60_setup("issue99-nooverwrite");
+        issue60_seed(&state);
+        compile_yesterday_if_missing(&state, issue99_today())
+            .expect("first pass compiles yesterday");
+        let rows_before = issue99_draft_rows(&state);
+        assert_eq!(rows_before.len(), 2);
+
+        // More raw data lands after the compile; a recompile would absorb
+        // it - the scheduled pass must not.
+        {
+            let db = state.db.lock().expect("db lock");
+            db.insert_event(&issue60_session(14, 0), "owner-laptop")
+                .expect("insert");
+        }
+        let outcome = compile_yesterday_if_missing(&state, issue99_today()).expect("pass succeeds");
+        assert_eq!(outcome, DailyCompileOutcome::AlreadyHasDrafts);
+
+        let rows_after = issue99_draft_rows(&state);
+        assert_eq!(
+            rows_after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            rows_before.iter().map(|row| row.id).collect::<Vec<_>>(),
+            "nothing was re-drafted"
+        );
+        assert!(
+            rows_after.iter().all(is_current_draft),
+            "no superseded history: the day was left untouched"
+        );
+    }
+
+    #[test]
+    fn a_failed_pass_stays_soft_and_leaves_yesterday_for_the_next_tick() {
+        let (_dir, state) = issue60_setup("issue99-failsoft");
+        issue60_seed(&state);
+        // Store failures surface as lock/storage errors: poison the shared
+        // question-store lock (the compile path locks it) to force one.
+        let questions = state.ts_questions();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = questions.lock().expect("hold the lock");
+            panic!("poison the question store lock");
+        }));
+        let outcome = compile_yesterday_if_missing(&state, issue99_today());
+        assert!(
+            outcome.is_err(),
+            "a compile failure surfaces as Err - the task logs it, never crashes"
+        );
+        assert!(
+            !day_has_current_drafts(&state, issue99_day()).expect("draft check"),
+            "the failed pass wrote nothing - the next tick re-compiles instead of skipping"
+        );
     }
 }
