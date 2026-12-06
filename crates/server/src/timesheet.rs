@@ -3,7 +3,10 @@
 //! Question queue (issue #44):
 //! - `GET /api/timesheet/questions?status=open|answered|all` - list with
 //!   evidence refs (each frame carries its `/evidence/{n}` URL). Default
-//!   filter `open`; newest first.
+//!   filter `open`; newest first. Rows also carry `display_question`
+//!   (issue #98): the Chinese display prompt rendered from the canonical
+//!   English text, the English text itself when the row's shape does not
+//!   parse.
 //! - `GET /api/timesheet/questions/{id}/evidence/{n}` - the n-th evidence
 //!   frame as JPEG bytes, resolved against the media root. The stored
 //!   `frame_path` (`media/<kind>/...` convention, same as the media index
@@ -117,7 +120,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
-use chrono::{Local, NaiveDate, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
 use refiner_timesheet::{
     current_draft_from_row, export_month_bytes, parse_day, parse_month, plan_day, store_day,
     superseded_question_ids, BlockTitler, CubewiseVocab, DayInput, DraftActivity, HeuristicTitler,
@@ -498,6 +501,7 @@ fn question_payload(question: &TsQuestion) -> Value {
         "id": question.id,
         "day": question.day,
         "question": question.question,
+        "display_question": render_display_question(&question.question),
         "status": question.status.as_str(),
         "answer": question.answer,
         "created_at": question.created_at,
@@ -529,6 +533,42 @@ fn parse_auto_detect(question: &str) -> (Option<String>, Option<f64>) {
         Some(activity.trim().to_string()),
         confidence.trim().parse::<f64>().ok(),
     )
+}
+
+/// The Chinese display prompt for a question row (issue #98): a
+/// render-only translation derived from the canonical English text on
+/// every list call - the stored `question` stays English and keeps
+/// doubling as the dedup key. The text shapes mirror
+/// `refiner_timesheet`'s `question_text_span`: compiler spans
+/// (`What were you working on HH:MM-HH:MM (app)?`) and worker instants
+/// (`What were you working on at <RFC3339>?...`). Rows of neither shape
+/// fall back to the canonical English text; the embedded app name (or
+/// summary note) is copied as-is in its original language.
+fn render_display_question(question: &str) -> String {
+    parse_display_question(question).unwrap_or_else(|| question.to_string())
+}
+
+/// Parse a question's display prompt (see [`render_display_question`]).
+fn parse_display_question(question: &str) -> Option<String> {
+    const QUESTION_TEXT_PREFIX: &str = "What were you working on ";
+    let rest = question.strip_prefix(QUESTION_TEXT_PREFIX)?;
+    if let Some(instant) = rest.strip_prefix("at ") {
+        // Analysis-worker format: the RFC3339 instant runs up to the '?'.
+        let raw = instant.split('?').next()?.trim();
+        let ts = DateTime::parse_from_rfc3339(raw).ok()?;
+        return Some(format!("{} 這一刻你在處理什麼工作？", ts.to_rfc3339()));
+    }
+    // Compiler format: "HH:MM-HH:MM (app)?".
+    let (times, tail) = rest.split_once(" (")?;
+    let app = tail.strip_suffix(")?")?;
+    let (start, end) = times.split_once('-')?;
+    let start = NaiveTime::parse_from_str(start.trim(), "%H:%M").ok()?;
+    let end = NaiveTime::parse_from_str(end.trim(), "%H:%M").ok()?;
+    Some(format!(
+        "{}-{}（{app}）這段時間你在處理什麼工作？",
+        start.format("%H:%M"),
+        end.format("%H:%M")
+    ))
 }
 
 // -------------------------------- POST /api/timesheet/questions/maintenance
@@ -2517,6 +2557,54 @@ mod tests {
         let payload = question_payload(&question);
         assert_eq!(payload["auto_detect"], "Compiling rules");
         assert!((payload["auto_confidence"].as_f64().expect("conf") - 0.45).abs() < 1e-9);
+    }
+
+    #[test]
+    fn display_question_renders_span_rows_in_chinese() {
+        let text = "What were you working on 15:00-15:05 (Code.exe)?";
+        let question = TsQuestion {
+            id: 7,
+            day: "2026-11-06".to_string(),
+            question: text.to_string(),
+            evidence: vec![],
+            status: TsQuestionStatus::Open,
+            answer: None,
+            created_at: "2026-11-06T02:00:00Z".to_string(),
+            answered_at: None,
+        };
+        let payload = question_payload(&question);
+        assert_eq!(payload["question"], text);
+        assert_eq!(
+            payload["display_question"],
+            "15:00-15:05（Code.exe）這段時間你在處理什麼工作？"
+        );
+    }
+
+    #[test]
+    fn display_question_renders_instant_rows_in_chinese() {
+        let text = "What were you working on at 2026-11-06T21:34:03+08:00? \
+                    (auto-detected: Excel.exe; confidence 0.20)";
+        assert_eq!(
+            render_display_question(text),
+            "2026-11-06T21:34:03+08:00 這一刻你在處理什麼工作？"
+        );
+    }
+
+    #[test]
+    fn display_question_falls_back_to_english_when_unparseable() {
+        assert_eq!(render_display_question("What was this?"), "What was this?");
+        assert_eq!(
+            render_display_question("What were you working on?"),
+            "What were you working on?"
+        );
+        assert_eq!(
+            render_display_question("What were you working on 25:00-26:00 (Code.exe)?"),
+            "What were you working on 25:00-26:00 (Code.exe)?"
+        );
+        assert_eq!(
+            render_display_question("What were you working on 15:00-15:05 Code.exe"),
+            "What were you working on 15:00-15:05 Code.exe"
+        );
     }
 
     #[tokio::test]
