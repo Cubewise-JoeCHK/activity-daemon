@@ -823,6 +823,8 @@
   }
 
   function questionHtml(q) {
+    const ask = q.display_question || q.question;
+    const langAttr = ask !== q.question ? ' lang="zh-Hant-HK"' : "";
     const conf = typeof q.auto_confidence === "number" ? q.auto_confidence : null;
     const lowConf = conf !== null && conf < 0.5;
     const evidence = (q.evidence || []).length > 0;
@@ -843,12 +845,12 @@
       const muted = lowConf ? " q-lowconf" : "";
       return `
       <div class="q-line${muted}" data-id="${q.id}">
-        <div class="q-line-text" title="${esc(q.question)}">${esc(q.question)}</div>
+        <div class="q-line-text"${langAttr} title="${esc(ask)}">${esc(ask)}</div>
         ${answerRow}
       </div>`;
     }
     const body = `
-        <div class="q-text">${esc(q.question)}</div>
+        <div class="q-text"${langAttr}>${esc(ask)}</div>
         <div class="q-meta">asked ${asked}</div>
         <div class="q-thumbs">${q.evidence.map((f) =>
           `<a href="${f.url}" target="_blank" rel="noopener" title="evidence frame"><img src="${f.url}" alt="" loading="lazy" onerror="this.parentNode.style.display='none'"></a>`).join("")}</div>
@@ -856,10 +858,10 @@
     if (lowConf) {
       // Low-confidence auto-detect with evidence (issue #69): collapsed by
       // default, the guess in the summary; expand only on demand.
-      const guess = q.auto_detect ? esc(q.auto_detect) : esc(q.question);
+      const guess = q.auto_detect ? esc(q.auto_detect) : esc(ask);
       return `
       <details class="q-card q-collapsed" data-id="${q.id}">
-        <summary><span class="q-guess">${guess}</span><span class="q-conf">conf ${Math.round(conf * 100)}%</span></summary>
+        <summary><span class="q-guess"${q.auto_detect ? "" : langAttr}>${guess}</span><span class="q-conf">conf ${Math.round(conf * 100)}%</span></summary>
         ${body}
       </details>`;
     }
