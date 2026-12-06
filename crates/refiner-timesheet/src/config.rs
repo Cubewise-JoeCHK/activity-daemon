@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LEMONADE_BASE_URL: &str = "http://127.0.0.1:11434/v1";
-pub const DEFAULT_LEMONADE_MODEL: &str = "Qwen3.6-35B-A3B-MTP-GGUF";
+pub const DEFAULT_LEMONADE_MODEL: &str = "Qwen4-35B-A3B-GGUF";
 /// `device` written on every `frame-analysis` event (the hub's own name in
 /// the central store).
 pub const DEFAULT_DEVICE_NAME: &str = "activity-hub";
@@ -265,7 +265,7 @@ mod tests {
         let cfg = TimesheetConfig::default();
         assert!(cfg.enabled);
         assert_eq!(cfg.lemonade_base_url, "http://127.0.0.1:11434/v1");
-        assert_eq!(cfg.lemonade_model, "Qwen3.6-35B-A3B-MTP-GGUF");
+        assert_eq!(cfg.lemonade_model, "Qwen4-35B-A3B-GGUF");
         assert_eq!(cfg.lemonade_api_key, "");
         assert_eq!(cfg.sampling_mode, SamplingMode::Keyframe);
         assert_eq!(cfg.max_per_hour, 8);
