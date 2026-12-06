@@ -18,8 +18,8 @@ reruns resume an interrupted archive run.
 
 Non-speech hallucinations (Whisper's signature repetition loops on silence,
 hold music, echo) are filtered two ways: segments with high no-speech
-probability and low confidence are dropped, and runs of identical
-consecutive lines are collapsed to their first occurrence.
+probability and low confidence are dropped, and runs of 4+ identical
+consecutive lines are collapsed to their first few occurrences.
 
 Stdlib only (tested with Python 3.12 on Ubuntu-24.04). Run from WSL against
 the Windows-host Lemonade over Tailscale (the hub inference contract):
@@ -105,7 +105,6 @@ def write_slice(src_path, start_sec, duration_sec, dst_path):
                     break
                 dst.writeframes(frames)
                 remaining -= len(frames) // (src.getsampwidth() * src.getnchannels())
-    return frame_rate
 
 
 def transcribe_slice(base_url, wav_path):
@@ -132,7 +131,10 @@ def transcribe_slice(base_url, wav_path):
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
     with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        return json.loads(response.read())
+        payload = json.loads(response.read())
+    if "segments" not in payload:
+        raise ValueError(f"unexpected transcription response: {str(payload)[:200]}")
+    return payload
 
 
 def looks_like_hallucination(segment):
