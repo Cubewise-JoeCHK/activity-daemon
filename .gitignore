@@ -4,3 +4,6 @@ target/
 *.db-shm
 media/
 *.old
+
+__pycache__/
+*.pyc

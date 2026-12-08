@@ -1,0 +1,10 @@
+[Unit]
+Description=Run chat-archiver daily at 00:30 Asia/Hong_Kong (issue #111)
+
+[Timer]
+OnCalendar=*-*-* 00:30:00 Asia/Hong_Kong
+Persistent=true
+Unit=chat-archiver.service
+
+[Install]
+WantedBy=timers.target

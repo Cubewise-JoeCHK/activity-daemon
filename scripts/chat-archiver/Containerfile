@@ -1,0 +1,23 @@
+# chat-archiver container (issue #111): nightly Teams chat archive job.
+# Deploy/runbook: docs/chat-archiver.md. Stdlib-only Python 3, no build step.
+#
+# Build (WSL, rootless podman; stock Ubuntu has no unqualified-search
+# registries, so the base image is fully qualified):
+#   podman build -t localhost/chat-archiver:latest <repo>/scripts/chat-archiver
+FROM docker.io/library/python:3.12-slim-bookworm
+
+# TLS trust for the Power Automate endpoints (HTTPS).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY chat_archiver.py /usr/local/bin/chat-archiver
+RUN chmod 0755 /usr/local/bin/chat-archiver
+
+# State volume (mounted from ~/chat-archiver-data in the quadlet): holds
+# state.json - the completed chat-day markers that make reruns skip work.
+ENV CHAT_ARCHIVER_DATA=/data
+VOLUME /data
+
+# LIST_CHATS_URL / GET_CHAT_URL (secrets) arrive via the quadlet env file.
+ENTRYPOINT ["/usr/local/bin/chat-archiver"]
