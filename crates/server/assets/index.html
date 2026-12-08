@@ -17,6 +17,16 @@
     <symbol id="i-cal" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="13.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 8.5h15M6.5 2.5v3M13.5 2.5v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
     <symbol id="i-sync" viewBox="0 0 20 20"><path d="M16.5 8A6.5 6.5 0 0 0 4.8 6.2M3.5 12a6.5 6.5 0 0 0 11.7 1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M16.8 3.5v4.5h-4.5M3.2 16.5V12h4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-sheet" viewBox="0 0 20 20"><rect x="3.5" y="2.5" width="13" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 7h7M6.5 10h7M6.5 13h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+    <symbol id="i-start" viewBox="0 0 16 16"><path d="M4.5 3v10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M12.5 3 6.5 8l6 5z" fill="currentColor"/></symbol>
+    <symbol id="i-end" viewBox="0 0 16 16"><path d="M11.5 3v10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M3.5 3l6 5-6 5z" fill="currentColor"/></symbol>
+    <symbol id="i-play" viewBox="0 0 16 16"><path d="M5 2.8v10.4L13.4 8z" fill="currentColor"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 16 16"><rect x="4" y="2.8" width="2.6" height="10.4" rx=".7" fill="currentColor"/><rect x="9.4" y="2.8" width="2.6" height="10.4" rx=".7" fill="currentColor"/></symbol>
+    <symbol id="i-close" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-noframe" viewBox="0 0 48 48"><rect x="6" y="9" width="36" height="30" rx="4" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 32l9-9 7 7 5-5 4 4" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16.5" cy="17.5" r="2.6" fill="currentColor"/><path d="M8 40 40 8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-qmark" viewBox="0 0 20 20"><path d="M6.6 7.2c.1-2 1.6-3.4 3.6-3.4 2.1 0 3.6 1.4 3.6 3.3 0 1.6-.9 2.4-2.1 3.2-1.1.8-1.5 1.4-1.5 2.5v.3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="10.2" cy="16" r="1.4" fill="currentColor"/></symbol>
+    <symbol id="i-check" viewBox="0 0 20 20"><path d="M4.5 10.5l3.6 3.6 7.4-8.2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-anchor" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 20 20"><path d="M10 3 2.5 16.5h15z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 8v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="14.3" r="1" fill="currentColor"/></symbol>
   </defs>
 </svg>
 
@@ -149,10 +159,65 @@
             <button class="icon-btn" id="ts-refresh" title="Refresh"><svg><use href="#i-sync"/></svg></button>
           </div>
         </div>
-        <div class="chat-scroll" id="ts-rows"><div class="empty">Loading…</div></div>
+        <div class="chat-scroll" id="ts-scroll">
+          <section class="day-player is-loading" id="day-player" aria-labelledby="dp-title" aria-busy="true">
+            <h2 class="vh" id="dp-title">Day player</h2>
+            <div class="dp-bar">
+              <div class="dp-day">
+                <span class="dp-k" id="dp-day-label">Day</span>
+                <button type="button" class="icon-btn sm" id="dp-prev" title="Previous day" aria-label="Previous day"><svg><use href="#i-chevl"/></svg></button>
+                <input type="date" id="dp-date" aria-labelledby="dp-day-label">
+                <button type="button" class="icon-btn sm" id="dp-next" title="Next day" aria-label="Next day"><svg><use href="#i-chevr"/></svg></button>
+              </div>
+              <dl class="dp-stats">
+                <div class="dp-stat"><dt>Active</dt><dd id="dp-stat-active">…</dd></div>
+                <div class="dp-stat"><dt>Meetings</dt><dd id="dp-stat-meet">…</dd></div>
+                <div class="dp-stat"><dt>Questions</dt><dd id="dp-stat-q">…</dd></div>
+              </dl>
+            </div>
+            <div class="dp-well">
+              <div class="dp-wellbar" id="dp-wellbar" hidden>
+                <div class="dp-meta" id="dp-meta"></div>
+                <div class="dp-clockwrap"><span class="dp-nextday" id="dp-nextday" hidden>Next day</span><span class="dp-clock" id="dp-clock">--:--</span></div>
+              </div>
+              <div class="dp-frame" id="dp-frame">
+                <div class="dp-host" id="dp-host"></div>
+                <div class="dp-pane" id="dp-pane" hidden></div>
+                <div class="dp-spinner" id="dp-spinner" role="img" aria-label="Loading frame" hidden></div>
+              </div>
+            </div>
+            <div class="dp-transport" id="dp-transport">
+              <div class="dp-controls">
+                <button type="button" class="icon-btn" id="dp-first" title="Jump to the first frame" aria-label="Jump to the first frame" disabled><svg><use href="#i-start"/></svg></button>
+                <button type="button" class="dp-play" id="dp-play" aria-label="Play" aria-describedby="dp-keys" disabled><svg id="dp-icon-play" aria-hidden="true"><use href="#i-play"/></svg><svg id="dp-icon-pause" aria-hidden="true" hidden><use href="#i-pause"/></svg><span id="dp-play-label">Play</span></button>
+                <button type="button" class="icon-btn" id="dp-last" title="Jump to the last frame" aria-label="Jump to the last frame" disabled><svg><use href="#i-end"/></svg></button>
+                <p class="dp-readout"><span class="dp-readout-time" id="dp-time">--:--:--</span><span class="dp-nextday" id="dp-time-nextday" hidden>Next day</span></p>
+                <div class="dp-speed" role="group" aria-labelledby="dp-speed-label">
+                  <span class="dp-k" id="dp-speed-label">Speed</span>
+                  <button type="button" class="dp-seg" data-speed="0.5" aria-pressed="false" disabled>0.5×</button><button type="button" class="dp-seg" data-speed="1" aria-pressed="true" disabled>1×</button><button type="button" class="dp-seg" data-speed="2" aria-pressed="false" disabled>2×</button><button type="button" class="dp-seg" data-speed="4" aria-pressed="false" disabled>4×</button>
+                </div>
+                <p class="dp-keys" id="dp-keys">Space: play or pause · Left / Right arrow keys: step 30 s</p>
+              </div>
+              <div class="dp-tl" id="dp-tl">
+                <div class="dp-night" id="dp-night" aria-hidden="true"></div>
+                <div class="dp-ruler" id="dp-ruler" aria-hidden="true"></div>
+                <div class="dp-lane dp-lane-meet" id="dp-lane-meet" aria-hidden="true"></div>
+                <div class="dp-lane dp-lane-afk" id="dp-lane-afk" aria-hidden="true"></div>
+                <div class="dp-lane dp-lane-apps" id="dp-lane-apps" aria-hidden="true"></div>
+                <div class="dp-gaps" id="dp-gaps" aria-hidden="true"></div>
+                <div class="dp-playhead" id="dp-playhead" aria-hidden="true"></div>
+                <input type="range" class="dp-scrub" id="dp-scrub" min="0" max="2879" step="1" value="0" aria-label="Playback position" disabled>
+                <div class="dp-pins" id="dp-pins"></div>
+              </div>
+              <ul class="dp-legend" id="dp-legend" aria-label="Timeline legend"></ul>
+            </div>
+          </section>
+          <div id="ts-rows"><div class="empty">Loading…</div></div>
+        </div>
       </main>
 
       <aside class="profile" id="ts-side">
+        <div id="ts-qcard" hidden></div>
         <div class="pf-section">Open questions</div>
         <div id="ts-questions"><div class="hint">Loading…</div></div>
         <div class="pf-section">Active projects</div>
@@ -165,6 +230,8 @@
 </div>
 
 <div class="error-banner" id="error-banner" hidden></div>
+<div class="dp-tip" id="dp-tip" role="tooltip" hidden></div>
+<div class="vh" id="dp-status" role="status"></div>
 <script src="/assets/app.js"></script>
 </body>
 </html>

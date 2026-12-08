@@ -100,7 +100,7 @@
 
   async function fetchJSON(url) {
     const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) throw new Error(url + " -> HTTP " + res.status);
+    if (!res.ok) throw Object.assign(new Error(url + " -> HTTP " + res.status), { status: res.status });
     return res.json();
   }
 
@@ -182,7 +182,7 @@
     if (state.view === "ts") {
       // Manual refresh only — the timesheet view never auto-refreshes, so
       // in-progress row edits are never clobbered.
-      jobs.push(refreshTsDays(), refreshTsDay(), refreshTsQuestions());
+      jobs.push(refreshTsDays(), refreshTsDay(), refreshTsQuestions(), refreshDayPlayer());
     } else {
       jobs.push(refreshMachines());
       if (state.view === "cal") jobs.push(refreshCalendar());
@@ -218,6 +218,7 @@
     if (view === "cal" && !state.weekCal) refreshCalendar();
     if (view === "machine" && !state.machines) refreshMachines();
     if (view === "ts") showTimesheet();
+    if (view !== "ts") pauseDayPlayer();
   }
 
   // --------------------------------------------------------- machine view
@@ -596,7 +597,7 @@
     if (!monthInput.value) monthInput.value = isoMonth(new Date());
     $("#ts-export-btn").disabled = !/^\d{4}-\d{2}$/.test(monthInput.value);
     await refreshTsVocab();
-    await Promise.all([refreshTsDays(), refreshTsDay(), refreshTsQuestions(), refreshTsStyle(), refreshTsActive()]);
+    await Promise.all([refreshTsDays(), refreshTsDay(), refreshTsQuestions(), refreshTsStyle(), refreshTsActive(), refreshDayPlayer()]);
   }
 
   async function refreshTsVocab() {
@@ -632,6 +633,12 @@
       state.tsSelectedDay = inMonth(todayIso) ? todayIso : (days.length ? days[0].day : isoDate(first));
       selectionChanged = true;
     }
+    // First visit / month switch: the auto-selected day has no data yet.
+    // (A day click re-renders too, but it fetches on its own.)
+    if (selectionChanged) {
+      refreshTsDay();
+      refreshDayPlayer();
+    }
     if (!days.length) {
       el.innerHTML = '<div class="empty">No drafted activities this month. Compile a day first (POST /api/timesheet/draft?date=…), or pick another month.</div>';
       return;
@@ -648,15 +655,8 @@
         </span>
       </button>`).join("");
     el.querySelectorAll(".list-item").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.tsSelectedDay = btn.dataset.day;
-        renderTsDays();
-        refreshTsDay();
-      });
+      btn.addEventListener("click", () => selectTsDay(btn.dataset.day));
     });
-    // First visit / month switch: the auto-selected day has no data yet.
-    // (A day click re-renders too, but it fetches on its own.)
-    if (selectionChanged) refreshTsDay();
   }
 
   async function refreshTsDay() {
@@ -892,6 +892,7 @@
         try {
           await sendJSON(`/api/timesheet/questions/${id}/answer`, "POST", { answer: text });
           await refreshTsQuestions();
+          dayPlayerQuestionChanged();
         } catch (e) {
           showError(e.message);
           answerBtn.disabled = false;
@@ -904,6 +905,7 @@
         try {
           await sendJSON(`/api/timesheet/questions/${id}/skip`, "POST", {});
           await refreshTsQuestions();
+          dayPlayerQuestionChanged();
         } catch (e) {
           showError(e.message);
           skipBtn.disabled = false;
@@ -1060,6 +1062,1143 @@
     });
   }
 
+  // ------------------------------------------------------ day player (#107)
+
+  const DP = {
+    SLOT_S: 30,
+    SLOTS: 2880,
+    START_S: 4 * 3600,
+    DAY_S: 86400,
+    NEAR_S: 45,
+    BASE_SLOTS_PER_S: 32,
+    AHEAD: 20,
+    BEHIND: 4,
+    MAX_LOADING: 6,
+    HOLE_SLOTS: 4,
+    PAD: 5,
+    MARKER_GAP: 28,
+    STEM: 14,
+    TOP_APPS: 6,
+    INTERACTIVE: "input, textarea, select, button, a[href], summary, [contenteditable]:not([contenteditable='false'])",
+  };
+  const DP_CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const DP_QMARK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.6 6.1c.1-1.6 1.3-2.7 2.9-2.7 1.7 0 2.9 1.1 2.9 2.6 0 1.3-.7 1.9-1.7 2.6-.9.6-1.2 1.1-1.2 2v.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="8.5" cy="13.3" r="1.15" fill="currentColor"/></svg>';
+  const DP_IDS = {
+    root: "day-player", date: "dp-date", prevDay: "dp-prev", nextDay: "dp-next",
+    statActive: "dp-stat-active", statMeet: "dp-stat-meet", statQ: "dp-stat-q",
+    meta: "dp-meta", wellbar: "dp-wellbar", clock: "dp-clock", nextday: "dp-nextday", frame: "dp-frame", host: "dp-host",
+    pane: "dp-pane", spinner: "dp-spinner", transport: "dp-transport",
+    first: "dp-first", play: "dp-play", playLabel: "dp-play-label", iconPlay: "dp-icon-play",
+    iconPause: "dp-icon-pause", last: "dp-last", time: "dp-time", timeNextday: "dp-time-nextday",
+    tl: "dp-tl", night: "dp-night", ruler: "dp-ruler", laneMeet: "dp-lane-meet", laneAfk: "dp-lane-afk",
+    laneApps: "dp-lane-apps", gaps: "dp-gaps", playhead: "dp-playhead", scrub: "dp-scrub", pins: "dp-pins",
+    legend: "dp-legend", tip: "dp-tip", status: "dp-status", card: "ts-qcard",
+  };
+
+  const dp = {
+    day: null, model: null, phase: "loading", req: 0, loadError: null,
+    slot: 0, playing: false, speed: 1, selected: null, saving: false,
+    cache: new Map(), queue: [], loadingCount: 0, shown: -1, shownImg: null, hasImage: false, hole: 0, metaKey: null,
+    evidenceFor: null, evidenceCache: new Map(),
+    staleTimer: 0, raf: 0, lastTs: 0, acc: 0, preloadTimer: 0, hideTimer: 0,
+    drafts: new Map(), pins: new Map(), el: null,
+  };
+
+  function dpEls() {
+    if (dp.el) return dp.el;
+    const els = {};
+    for (const [key, id] of Object.entries(DP_IDS)) els[key] = document.getElementById(id);
+    els.speedButtons = [...document.querySelectorAll(".dp-seg")];
+    dp.el = els;
+    return els;
+  }
+
+  function dpNode(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function dpMark(cls, icon) {
+    const mark = dpNode("span", cls);
+    mark.setAttribute("aria-hidden", "true");
+    if (icon) mark.innerHTML = icon;
+    return mark;
+  }
+
+  const dpPad2 = (n) => String(n).padStart(2, "0");
+  const dpClampSlot = (slot) => Math.min(DP.SLOTS - 1, Math.max(0, slot));
+  const dpPos = (frac) => `calc(${DP.PAD}px + (100% - ${2 * DP.PAD}px) * ${frac})`;
+  const dpWidth = (frac) => `calc((100% - ${2 * DP.PAD}px) * ${frac})`;
+
+  function stampParts(ts) {
+    const m = /^(\d{4}-\d\d-\d\d)T(\d\d):(\d\d):(\d\d)/.exec(String(ts ?? ""));
+    return m ? { date: m[1], sec: +m[2] * 3600 + +m[3] * 60 + +m[4] } : null;
+  }
+
+  function shiftIsoDate(day, n) {
+    const [y, m, d] = day.split("-").map(Number);
+    const x = new Date(Date.UTC(y, m - 1, d + n));
+    return x.getUTCFullYear() + "-" + dpPad2(x.getUTCMonth() + 1) + "-" + dpPad2(x.getUTCDate());
+  }
+
+  function dpClock(off, withSec) {
+    const t = ((DP.START_S + Math.round(off)) % DP.DAY_S + DP.DAY_S) % DP.DAY_S;
+    const clock = dpPad2(Math.floor(t / 3600)) + ":" + dpPad2(Math.floor(t / 60) % 60);
+    return withSec ? clock + ":" + dpPad2(t % 60) : clock;
+  }
+
+  const dpIsNext = (off) => off >= DP.DAY_S - DP.START_S;
+  const dpDayPrefix = (off) => (dpIsNext(off) ? "Next day " : "");
+  const dpClockLabel = (off) => dpDayPrefix(off) + dpClock(off, true);
+
+  function buildDayModel(payload) {
+    const day = payload.day || state.tsSelectedDay;
+    const nextDay = shiftIsoDate(day, 1);
+    const offsetOf = (ts) => {
+      const p = stampParts(ts);
+      if (!p) return null;
+      if (p.date === day) return p.sec - DP.START_S;
+      if (p.date === nextDay) return p.sec + DP.DAY_S - DP.START_S;
+      return null;
+    };
+    const clipSpans = (list) => {
+      const spans = [], ticks = [];
+      for (const s of list || []) {
+        const a = offsetOf(s.start), b = offsetOf(s.end);
+        if (a == null || b == null) continue;
+        const from = Math.max(0, a), to = Math.min(DP.DAY_S, b);
+        if (to > from) spans.push([from, to]);
+        else if (a >= 0 && a <= DP.DAY_S) ticks.push(a);
+      }
+      return { spans: mergeIntervals(spans), ticks };
+    };
+    const meeting = clipSpans(payload.meetings);
+    const afk = clipSpans(payload.afk).spans;
+    const windows = [];
+    const perApp = new Map();
+    for (const w of payload.windows || []) {
+      const a = offsetOf(w.start), b = offsetOf(w.end);
+      if (a == null || b == null) continue;
+      const from = Math.max(0, a), to = Math.min(DP.DAY_S, b);
+      if (to <= from) continue;
+      const app = w.app || "(no app name)";
+      windows.push({ from, to, app });
+      if (!perApp.has(app)) perApp.set(app, []);
+      perApp.get(app).push([from, to]);
+    }
+    windows.sort((x, y) => x.from - y.from || x.to - y.to);
+    const minutesMinusAfk = (list) =>
+      subtractIntervals(mergeIntervals(list), afk).reduce((sum, [a, b]) => sum + b - a, 0);
+    const apps = [...perApp]
+      .map(([app, list]) => ({ app, sec: minutesMinusAfk(list) }))
+      .sort((x, y) => y.sec - x.sec || x.app.localeCompare(y.app));
+    const appCode = new Map();
+    const other = { count: 0, sec: 0 };
+    apps.forEach((a, i) => {
+      if (i < DP.TOP_APPS) {
+        a.code = "dp-a" + (i + 1);
+        appCode.set(a.app, a.code);
+      } else {
+        other.count += 1;
+        other.sec += a.sec;
+      }
+    });
+    const frames = [];
+    for (const f of payload.frames || []) {
+      const at = offsetOf(f.ts);
+      if (at != null && at >= 0 && at < DP.DAY_S) frames.push({ at, url: f.url });
+    }
+    frames.sort((a, b) => a.at - b.at);
+    const slotFrame = new Int32Array(DP.SLOTS).fill(-1);
+    let near = 0;
+    for (let s = 0; s < DP.SLOTS; s++) {
+      const t = s * DP.SLOT_S;
+      while (near + 1 < frames.length && Math.abs(frames[near + 1].at - t) < Math.abs(frames[near].at - t)) near++;
+      if (frames.length && Math.abs(frames[near].at - t) <= DP.NEAR_S) slotFrame[s] = near;
+    }
+    const firstSlot = frames.length ? Math.floor(frames[0].at / DP.SLOT_S) : -1;
+    const lastSlot = frames.length ? Math.floor(frames[frames.length - 1].at / DP.SLOT_S) : -1;
+    const questions = [];
+    let untimed = 0;
+    for (const q of payload.questions || []) {
+      if (q.status !== "open" && q.status !== "answered") continue;
+      const at = q.ts == null ? null : offsetOf(q.ts);
+      if (at == null) { untimed++; continue; }
+      questions.push({
+        id: q.id,
+        at,
+        slot: dpClampSlot(Math.round(at / DP.SLOT_S)),
+        pinAt: Math.min(DP.DAY_S, Math.max(0, at)),
+        outside: at < 0 || at >= DP.DAY_S,
+        stamp: String(q.ts).replace("T", " ").slice(0, 19),
+        status: q.status,
+        answer: q.answer || "",
+        question: String(q.question || ""),
+        display: String(q.display_question || q.question || ""),
+      });
+    }
+    questions.sort((x, y) => x.at - y.at || x.id - y.id);
+    const activeS = minutesMinusAfk(windows.map((w) => [w.from, w.to]));
+    const meetS = meeting.spans.reduce((sum, [a, b]) => sum + b - a, 0);
+    return {
+      day, frames, slotFrame, firstSlot, lastSlot, questions, untimed,
+      meetings: meeting.spans, meetingTicks: meeting.ticks, afk, windows, apps, appCode, other,
+      activeS, meetS,
+      empty: !frames.length && !windows.length && !meeting.spans.length && !meeting.ticks.length && !afk.length && !questions.length,
+    };
+  }
+
+  function dpSpanAt(list, t) {
+    let lo = 0, hi = list.length - 1, hit = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].from <= t) { hit = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    for (let i = hit; i >= 0 && i > hit - 8; i--) if (list[i].to > t) return list[i];
+    return null;
+  }
+
+  function dpStateAt(off) {
+    const m = dp.model;
+    const inside = (list) => list.some(([a, b]) => off >= a && off < b);
+    return {
+      app: dpSpanAt(m.windows, off)?.app || null,
+      meeting: inside(m.meetings),
+      afk: inside(m.afk),
+    };
+  }
+
+  function dpNearestFrame(t) {
+    const frames = dp.model.frames;
+    let lo = 0, hi = frames.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (frames[mid].at < t) lo = mid + 1; else hi = mid;
+    }
+    if (lo > 0 && Math.abs(frames[lo - 1].at - t) < Math.abs(frames[lo].at - t)) lo -= 1;
+    return lo;
+  }
+
+  function dpLoadFrame(i) {
+    let entry = dp.cache.get(i);
+    if (entry) return entry;
+    const frame = dp.model.frames[i];
+    const img = new Image();
+    entry = { img, ok: false, error: false, started: false };
+    dp.cache.set(i, entry);
+    img.alt = "Screen capture at " + dpClockLabel(frame.at);
+    img.onload = () => { entry.ok = true; dpFrameDone(i, entry); };
+    img.onerror = () => { entry.error = true; dpFrameDone(i, entry); };
+    dp.queue.push(i);
+    dpPump();
+    return entry;
+  }
+
+  function dpFrameDone(i, entry) {
+    dp.loadingCount = Math.max(0, dp.loadingCount - 1);
+    dpPump();
+    if (dp.cache.get(i) === entry && dp.phase === "ready" && !dp.playing && dp.model.slotFrame[dp.slot] === i) dpPaint();
+  }
+
+  function dpPump() {
+    while (dp.loadingCount < DP.MAX_LOADING && dp.queue.length) {
+      const i = dp.queue.shift();
+      const entry = dp.cache.get(i);
+      if (!entry || entry.started || entry.ok || entry.error) continue;
+      entry.started = true;
+      dp.loadingCount += 1;
+      entry.img.src = dp.model.frames[i].url;
+    }
+  }
+
+  function dpPreload() {
+    const m = dp.model;
+    if (!m || dp.phase !== "ready" || !m.frames.length) return;
+    const current = m.slotFrame[dp.slot];
+    const base = current >= 0 ? current : dpNearestFrame(dp.slot * DP.SLOT_S);
+    const stride = dp.playing ? (dp.speed >= 4 ? 4 : dp.speed >= 2 ? 2 : 1) : 1;
+    const wanted = [];
+    if (current >= 0) wanted.push(current);
+    for (let k = stride; k <= DP.AHEAD; k += stride) wanted.push(base + k);
+    for (let k = 1; k <= DP.BEHIND; k++) wanted.push(base - k);
+    const keep = new Set(wanted.filter((i) => i >= 0 && i < m.frames.length));
+    if (dp.shown >= 0) keep.add(dp.shown);
+    for (const i of keep) dpLoadFrame(i);
+    for (const i of [...dp.cache.keys()]) if (!keep.has(i)) dp.cache.delete(i);
+    dp.queue = wanted.filter((i) => {
+      const entry = dp.cache.get(i);
+      return entry && !entry.started;
+    });
+    dpPump();
+  }
+
+  function dpSchedulePreload() {
+    if (dp.preloadTimer) return;
+    dp.preloadTimer = setTimeout(() => {
+      dp.preloadTimer = 0;
+      dpPreload();
+    }, 30);
+  }
+
+  function dpShowImage(img) {
+    const e = dpEls();
+    clearTimeout(dp.staleTimer);
+    e.frame.classList.remove("is-stale");
+    e.spinner.hidden = true;
+    if (dp.shownImg !== img) {
+      e.host.replaceChildren(img);
+      dp.shownImg = img;
+    }
+    dp.hasImage = true;
+    if (!e.pane.hidden) dpPane(null);
+  }
+
+  function dpShow(i, entry) {
+    dpShowImage(entry.img);
+    dp.shown = i;
+  }
+
+  function dpClearFrame() {
+    const e = dpEls();
+    clearTimeout(dp.staleTimer);
+    e.frame.classList.remove("is-stale");
+    e.spinner.hidden = true;
+    e.host.replaceChildren();
+    dp.shown = -1;
+    dp.shownImg = null;
+    dp.hasImage = false;
+  }
+
+  function dpEvidenceQuestion() {
+    return dp.evidenceFor === null ? null : dp.model.questions.find((q) => q.id === dp.evidenceFor) || null;
+  }
+
+  function dpPaintEvidence(q) {
+    const e = dpEls();
+    let entry = dp.evidenceCache.get(q.id);
+    if (!entry) {
+      const img = new Image();
+      entry = { img, ok: false, error: false };
+      dp.evidenceCache.set(q.id, entry);
+      img.alt = "Evidence frame at " + dpClockLabel(q.at);
+      img.onload = () => { entry.ok = true; if (dp.evidenceFor === q.id) dpPaintEvidence(q); };
+      img.onerror = () => { entry.error = true; if (dp.evidenceFor === q.id) dpPaintEvidence(q); };
+      img.src = `/api/timesheet/questions/${q.id}/evidence/0`;
+    }
+    if (entry.ok) { dpShowImage(entry.img); return; }
+    if (entry.error) {
+      dp.evidenceFor = null;
+      dpRenderCursor();
+      return;
+    }
+    clearTimeout(dp.staleTimer);
+    dp.staleTimer = setTimeout(() => {
+      if (dp.hasImage) { e.frame.classList.add("is-stale"); e.spinner.hidden = false; }
+      else dpPane("frame-loading");
+    }, 160);
+  }
+
+  function dpPaint() {
+    if (dp.phase !== "ready") return;
+    const e = dpEls(), m = dp.model;
+    const evidence = dpEvidenceQuestion();
+    if (evidence) { dpPaintEvidence(evidence); return; }
+    const i = m.slotFrame[dp.slot];
+    if (i < 0) {
+      dp.hole += 1;
+      if (dp.playing && dp.hole <= DP.HOLE_SLOTS && dp.hasImage) return;
+      dpClearFrame();
+      dpPane(m.frames.length ? "noframe" : "noframes");
+      return;
+    }
+    dp.hole = 0;
+    const entry = dpLoadFrame(i);
+    if (entry.ok) { dpShow(i, entry); return; }
+    if (entry.error) {
+      if (!dp.playing) { dpClearFrame(); dpPane("frame-error"); }
+      return;
+    }
+    if (dp.playing) {
+      for (let k = i - 1; k >= 0 && k >= i - 16; k--) {
+        const back = dp.cache.get(k);
+        if (back && back.ok) { dpShow(k, back); return; }
+      }
+      return;
+    }
+    clearTimeout(dp.staleTimer);
+    dp.staleTimer = setTimeout(() => {
+      if (dp.hasImage) { e.frame.classList.add("is-stale"); e.spinner.hidden = false; }
+      else dpPane("frame-loading");
+    }, 160);
+  }
+
+  function dpGapText() {
+    const m = dp.model;
+    const t = dp.slot * DP.SLOT_S;
+    let next = 0;
+    while (next < m.frames.length && m.frames[next].at < t) next++;
+    const prev = next > 0 ? m.frames[next - 1] : null;
+    const after = next < m.frames.length ? m.frames[next] : null;
+    if (prev && after) return "No captures between " + dpClockLabel(prev.at) + " and " + dpClockLabel(after.at);
+    if (after) return "No captures before " + dpClockLabel(after.at);
+    if (prev) return "No captures after " + dpClockLabel(prev.at);
+    return "";
+  }
+
+  function dpPane(variant, action) {
+    const e = dpEls();
+    if (!variant) { e.pane.replaceChildren(); e.pane.hidden = true; return; }
+    const box = (icon, title, text, button) => {
+      e.pane.replaceChildren();
+      if (icon) {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("aria-hidden", "true");
+        svg.innerHTML = `<use href="${icon}"/>`;
+        e.pane.append(svg);
+      }
+      e.pane.append(dpNode("span", "dp-big", title));
+      if (text) e.pane.append(dpNode("span", "dp-small", text));
+      if (button) {
+        const btn = dpNode("button", "dp-wellbtn", button.label);
+        btn.type = "button";
+        btn.addEventListener("click", button.run);
+        e.pane.append(btn);
+      }
+    };
+    if (variant === "loading") {
+      const skeleton = dpNode("div", "dp-skel");
+      skeleton.append(dpNode("span"), dpNode("span"), dpNode("span"));
+      e.pane.replaceChildren(skeleton);
+    } else if (variant === "empty") {
+      box("#i-cal", "Nothing recorded on " + dp.day,
+        "No screen captures, window activity or meetings were found between 04:00 and 04:00 the next day. Pick another day above.");
+    } else if (variant === "error") {
+      box("#i-alert", "Couldn't load " + dp.day, dp.loadError === "http"
+        ? "The hub answered with an error. Try again in a moment; if it keeps failing, the problem is on the hub side."
+        : "The hub didn't answer. Check that it is running, then try again.",
+        { label: "Try again", run: () => refreshDayPlayer() });
+    } else if (variant === "noframe") {
+      box("#i-noframe", "No frame", dpGapText());
+    } else if (variant === "noframes") {
+      box("#i-noframe", "No frames for this day",
+        "Screen captures for this day are not on the hub. The timeline below still shows the recorded activity.");
+    } else if (variant === "frame-error") {
+      box("#i-noframe", "This frame couldn't be loaded",
+        "The hub didn't return the capture. It may have been removed since the day was loaded.",
+        { label: "Try again", run: () => { dp.cache.delete(dp.model.slotFrame[dp.slot]); dpPaint(); } });
+    } else if (variant === "frame-loading") {
+      box(null, "Loading frame…");
+    }
+    e.pane.hidden = false;
+  }
+
+  function dpRenderContext() {
+    if (dp.selected === null || dp.phase !== "ready") return;
+    document.querySelectorAll("#ts-qcard .dp-mini[data-step]").forEach((btn) => {
+      const target = dp.slot + Number(btn.dataset.step);
+      btn.disabled = target < 0 || target > DP.SLOTS - 1;
+    });
+  }
+
+  function dpRenderCursor() {
+    const e = dpEls(), m = dp.model;
+    if (!m) return;
+    const off = dp.slot * DP.SLOT_S;
+    const next = dpIsNext(off);
+    e.clock.textContent = dpClock(off);
+    e.nextday.hidden = !next;
+    e.timeNextday.hidden = !next;
+    e.time.textContent = dpClock(off, true);
+    e.scrub.value = String(dp.slot);
+    e.tl.style.setProperty("--f", String(dp.slot / (DP.SLOTS - 1)));
+    const st = dpStateAt(off);
+    const parts = [];
+    if (st.app) parts.push(st.app);
+    if (st.meeting) parts.push("in a meeting");
+    if (st.afk) parts.push("away");
+    e.scrub.setAttribute("aria-valuetext",
+      dpClockLabel(off) + (parts.length ? ", " + parts.join(", ") : "") + ", step " + (dp.slot + 1) + " of " + DP.SLOTS);
+    const i = m.slotFrame[dp.slot];
+    const evidence = dpEvidenceQuestion();
+    const key = [evidence ? "e" + evidence.id : "", i, st.app, st.meeting, st.afk].join("|");
+    if (key !== dp.metaKey) {
+      dp.metaKey = key;
+      const frag = document.createDocumentFragment();
+      frag.append(dpNode("span", "dp-chip time", evidence
+        ? "Evidence frame " + dpClockLabel(evidence.at)
+        : (i >= 0 ? "Frame " + dpClockLabel(m.frames[i].at) : (m.frames.length ? "No frame" : "No frames"))));
+      if (st.app) {
+        const chip = dpNode("span", "dp-chip");
+        chip.title = st.app;
+        chip.append(dpMark("dp-sw " + (m.appCode.get(st.app) || "dp-ax")), document.createTextNode(st.app));
+        frag.append(chip);
+      }
+      if (st.meeting) frag.append(dpNode("span", "dp-chip meet", "In meeting"));
+      if (st.afk) frag.append(dpNode("span", "dp-chip afk", "Away"));
+      e.meta.replaceChildren(frag);
+    }
+    dpPaint();
+    dpRenderContext();
+  }
+
+  function dpSetSlot(slot, evidenceId) {
+    dp.slot = dpClampSlot(slot);
+    dp.evidenceFor = evidenceId || null;
+    dpSchedulePreload();
+    dpRenderCursor();
+  }
+
+  function dpSyncPlay() {
+    const e = dpEls();
+    e.playLabel.textContent = dp.playing ? "Pause" : "Play";
+    e.play.setAttribute("aria-label", dp.playing ? "Pause" : "Play");
+    e.iconPlay.hidden = dp.playing;
+    e.iconPause.hidden = !dp.playing;
+  }
+
+  function dpSetPlaying(on, silent) {
+    const m = dp.model;
+    on = !!on && dp.phase === "ready" && !!m && m.firstSlot >= 0;
+    if (on === dp.playing) return;
+    dp.playing = on;
+    dpSyncPlay();
+    cancelAnimationFrame(dp.raf);
+    if (on) {
+      const restart = dp.slot >= m.lastSlot;
+      dp.hole = 0;
+      dp.acc = 0;
+      dp.lastTs = 0;
+      if (restart) {
+        dp.slot = m.firstSlot;
+        dp.evidenceFor = null;
+      }
+      dp.raf = requestAnimationFrame(dpTick);
+      if (restart) dpRenderCursor();
+      if (!silent) dpAnnounce("Playing at " + dp.speed + " times speed");
+    } else {
+      if (!silent) dpAnnounce("Paused at " + dpClockLabel(dp.slot * DP.SLOT_S));
+      dpPaint();
+    }
+    dpSchedulePreload();
+  }
+
+  function dpTick(ts) {
+    const m = dp.model;
+    if (!m || dp.phase !== "ready") { dpSetPlaying(false, true); return; }
+    if (dp.lastTs === 0) dp.lastTs = ts;
+    dp.acc += Math.min(0.25, (ts - dp.lastTs) / 1000) * dp.speed * DP.BASE_SLOTS_PER_S;
+    dp.lastTs = ts;
+    const advance = Math.floor(dp.acc);
+    if (advance > 0) {
+      dp.acc -= advance;
+      if (dp.slot + advance >= m.lastSlot) {
+        dpSetSlot(m.lastSlot);
+        dpSetPlaying(false, true);
+        dpAnnounce("Reached the last frame of the day");
+        return;
+      }
+      dpSetSlot(dp.slot + advance);
+    }
+    dp.raf = requestAnimationFrame(dpTick);
+  }
+
+  function dpToggle() {
+    dpSetPlaying(!dp.playing);
+  }
+
+  function dpStep(delta) {
+    dpSetPlaying(false);
+    dpSetSlot(dp.slot + delta);
+  }
+
+  function dpAppRuns(m) {
+    const runs = [];
+    for (const w of m.windows) {
+      const code = m.appCode.get(w.app) || "dp-ax";
+      const last = runs[runs.length - 1];
+      if (last && last.code === code && w.from <= last.to) last.to = Math.max(last.to, w.to);
+      else runs.push({ code, from: w.from, to: w.to });
+    }
+    return runs;
+  }
+
+  function dpSeg(cls, from, to) {
+    const node = dpNode("span", cls);
+    node.style.left = (from / DP.DAY_S * 100).toFixed(4) + "%";
+    node.style.width = ((to - from) / DP.DAY_S * 100).toFixed(4) + "%";
+    return node;
+  }
+
+  function dpBuildRuler() {
+    const e = dpEls(), m = dp.model;
+    if (!m || dp.phase !== "ready") return;
+    const usable = e.tl.clientWidth - 2 * DP.PAD;
+    if (usable <= 0) return;
+    const every = [1, 2, 3, 4, 6].find((k) => k * usable / 24 >= 38) || 6;
+    const nextDate = shiftIsoDate(m.day, 1).slice(5);
+    const frag = document.createDocumentFragment();
+    const hours = [];
+    for (let h = 0; h <= 24; h += every) {
+      const edge = h === 0 ? " dp-edge-first" : h === 24 ? " dp-edge-last" : "";
+      const label = dpNode("span", "dp-hour" + edge, dpPad2((4 + h) % 24));
+      label.style.left = dpPos(h / 24);
+      frag.append(label);
+      hours.push(label);
+    }
+    const tag = dpNode("span", "dp-hour dp-midnight", usable < 520 ? nextDate : "Next day " + nextDate);
+    tag.style.left = dpPos(1 - DP.START_S / DP.DAY_S);
+    frag.append(tag);
+    e.ruler.replaceChildren(frag);
+    dpDeclutterRuler(hours, tag);
+    const minGap = 104 / (usable / DP.DAY_S);
+    const gaps = document.createDocumentFragment();
+    let prevTo = 0;
+    const mark = (to) => {
+      if (to - prevTo < minGap) return;
+      const label = dpNode("span", "dp-gaplabel");
+      label.style.left = (prevTo / DP.DAY_S * 100).toFixed(4) + "%";
+      label.style.width = ((to - prevTo) / DP.DAY_S * 100).toFixed(4) + "%";
+      label.append(dpNode("span", "", "No activity"));
+      gaps.append(label);
+    };
+    for (const run of dpAppRuns(m)) {
+      mark(run.from);
+      prevTo = Math.max(prevTo, run.to);
+    }
+    mark(DP.DAY_S);
+    e.gaps.replaceChildren(gaps);
+  }
+
+  function dpDeclutterRuler(hours, tag) {
+    const rect = (node) => node.getBoundingClientRect();
+    const touches = (a, b) => a.left < b.right + 2 && a.right > b.left - 2;
+    const kept = [hours[0], hours[hours.length - 1]].map(rect);
+    tag.hidden = kept.some((k) => touches(rect(tag), k));
+    if (!tag.hidden) kept.push(rect(tag));
+    for (const label of hours.slice(1, -1)) label.hidden = kept.some((k) => touches(rect(label), k));
+  }
+
+  function dpRefreshPin(q) {
+    const btn = dp.pins.get(q.id);
+    if (!btn) return;
+    const done = q.status === "answered";
+    btn.classList.toggle("is-done", done);
+    btn.classList.toggle("is-open", !done);
+    btn.setAttribute("aria-expanded", String(dp.selected === q.id));
+    btn.setAttribute("aria-label",
+      (q.outside ? "" : dpDayPrefix(q.at)) + dpClock(q.at, true) + ", " + (done ? "answered" : "open") + " question");
+    btn.firstChild.innerHTML = done ? DP_CHECK : DP_QMARK;
+  }
+
+  function dpBuildPins() {
+    const e = dpEls(), m = dp.model;
+    dp.pins.clear();
+    const frag = document.createDocumentFragment();
+    for (const q of m.questions) {
+      const wrap = dpNode("div", "dp-pinwrap");
+      wrap.dataset.frac = String(q.pinAt / DP.DAY_S);
+      wrap.append(dpNode("span", "dp-stem"));
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dp-pin";
+      btn.setAttribute("aria-controls", e.card.id);
+      btn.setAttribute("aria-describedby", e.tip.id);
+      btn.append(dpMark("dp-marker"));
+      wrap.append(btn);
+      dp.pins.set(q.id, btn);
+      frag.append(wrap);
+      btn.addEventListener("pointerenter", (ev) => { if (ev.pointerType !== "touch") dpPinTip(q, btn); });
+      btn.addEventListener("pointerleave", dpHideTipSoon);
+      btn.addEventListener("focus", () => dpPinTip(q, btn));
+      btn.addEventListener("blur", dpHideTipSoon);
+      btn.addEventListener("click", () => dpOpenQuestion(q, true));
+    }
+    e.pins.replaceChildren(frag);
+    m.questions.forEach(dpRefreshPin);
+  }
+
+  function dpLayoutPins() {
+    const e = dpEls();
+    const usable = e.pins.clientWidth - 2 * DP.PAD;
+    const wraps = [...e.pins.children];
+    if (usable <= 0 || !wraps.length) return;
+    const targets = wraps.map((wrap) => DP.PAD + usable * Number(wrap.dataset.frac));
+    const groups = [];
+    targets.forEach((x, index) => {
+      groups.push({ sum: x - index * DP.MARKER_GAP, count: 1, from: index, to: index });
+      while (groups.length > 1) {
+        const b = groups[groups.length - 1], a = groups[groups.length - 2];
+        if (a.sum / a.count <= b.sum / b.count) break;
+        groups.pop();
+        groups.pop();
+        groups.push({ sum: a.sum + b.sum, count: a.count + b.count, from: a.from, to: b.to });
+      }
+    });
+    const placed = targets.slice();
+    for (const g of groups) {
+      const base = g.sum / g.count;
+      for (let i = g.from; i <= g.to; i++) placed[i] = base + i * DP.MARKER_GAP;
+    }
+    const half = DP.MARKER_GAP / 2;
+    const left = Math.min(...placed), right = Math.max(...placed);
+    const shift = left < half ? half - left : right > e.pins.clientWidth - half ? e.pins.clientWidth - half - right : 0;
+    wraps.forEach((wrap, index) => {
+      const dx = placed[index] + shift - targets[index];
+      wrap.style.left = targets[index].toFixed(1) + "px";
+      wrap.lastChild.style.transform = `translateX(${dx.toFixed(1)}px)`;
+      const stem = wrap.firstChild;
+      stem.style.height = Math.hypot(dx, DP.STEM).toFixed(1) + "px";
+      stem.style.transform = `translateX(-50%) rotate(${(Math.atan2(dx, DP.STEM) * 180 / Math.PI).toFixed(2)}deg)`;
+    });
+  }
+
+  function dpRenderTimeline() {
+    const e = dpEls(), m = dp.model;
+    e.night.style.left = dpPos(1 - DP.START_S / DP.DAY_S);
+    e.night.style.width = dpWidth(DP.START_S / DP.DAY_S);
+    e.laneMeet.replaceChildren(
+      ...m.meetings.map(([a, b]) => dpSeg("dp-span dp-meet", a, b)),
+      ...m.meetingTicks.map((t) => dpSeg("dp-span dp-meet dp-tick", t - DP.SLOT_S, t + DP.SLOT_S)),
+    );
+    e.laneAfk.replaceChildren(...m.afk.map(([a, b]) => dpSeg("dp-span dp-afk", a, b)));
+    e.laneApps.replaceChildren(...dpAppRuns(m).map((r) => dpSeg("dp-run " + r.code, r.from, r.to)));
+    dpBuildPins();
+    dpBuildRuler();
+    dpLayoutPins();
+  }
+
+  function dpLegendItem(markCls, icon, name, minutes) {
+    const item = document.createElement("li");
+    item.append(dpMark(markCls, icon), dpNode("span", "dp-name", name));
+    if (minutes) item.append(dpNode("span", "dp-min", minutes));
+    return item;
+  }
+
+  function dpCountItem(icon, markerCls, n, word) {
+    const span = dpNode("span", "dp-count");
+    span.append(dpMark("dp-mk " + markerCls, icon), document.createTextNode(n + " " + word));
+    return span;
+  }
+
+  function dpRenderLegend() {
+    const e = dpEls(), m = dp.model;
+    const frag = document.createDocumentFragment();
+    for (const a of m.apps) {
+      if (a.code) frag.append(dpLegendItem("dp-sw " + a.code, null, a.app, fmtDur(a.sec)));
+    }
+    if (m.other.count) {
+      frag.append(dpLegendItem("dp-sw dp-ax", null, "Other apps (" + m.other.count + ")", fmtDur(m.other.sec)));
+    }
+    frag.append(dpLegendItem("dp-sw dp-sw-meet", null, "Meeting"));
+    frag.append(dpLegendItem("dp-sw dp-sw-afk", null, "Away (AFK)"));
+    frag.append(dpLegendItem("dp-mk is-open", DP_QMARK, "Open question"));
+    frag.append(dpLegendItem("dp-mk is-done", DP_CHECK, "Answered"));
+    if (m.untimed) {
+      const one = m.untimed === 1;
+      frag.append(dpNode("li", "dp-note", m.untimed + (one ? " question has" : " questions have")
+        + " no time attached and " + (one ? "is" : "are") + " not on the timeline. Look for "
+        + (one ? "it" : "them") + " under Open questions."));
+    }
+    e.legend.replaceChildren(frag);
+  }
+
+  function dpRenderStats() {
+    const e = dpEls(), m = dp.model;
+    if (!m) {
+      for (const el of [e.statActive, e.statMeet, e.statQ]) el.textContent = "…";
+      return;
+    }
+    const meetings = m.meetings.length;
+    const open = m.questions.filter((q) => q.status !== "answered").length;
+    e.statActive.textContent = m.activeS ? fmtDur(m.activeS) : "0 min";
+    e.statMeet.textContent = m.meetS
+      ? fmtDur(m.meetS) + (meetings ? " · " + meetings + (meetings === 1 ? " meeting" : " meetings") : "")
+      : "0 min";
+    e.statQ.replaceChildren(
+      dpCountItem(DP_QMARK, "is-open", open, "open"),
+      dpCountItem(DP_CHECK, "is-done", m.questions.length - open, "answered"),
+    );
+  }
+
+  function dpSelectedQuestion() {
+    return dp.model?.questions.find((q) => q.id === dp.selected) || null;
+  }
+
+  function dpSyncSubmit() {
+    const q = dpSelectedQuestion();
+    const submit = $("#dp-submit"), answer = $("#dp-answer");
+    if (!q || !submit || !answer) return;
+    const done = q.status === "answered";
+    submit.disabled = dp.saving || (done && answer.value.trim() === q.answer.trim());
+    submit.textContent = dp.saving ? "Saving…" : done ? "Update answer" : "Mark answered";
+  }
+
+  function dpCardMessages(noteText, alertText) {
+    const note = $("#dp-note"), alertEl = $("#dp-alert");
+    if (!note || !alertEl) return;
+    note.textContent = noteText || "";
+    alertEl.textContent = alertText || "";
+    alertEl.hidden = !alertText;
+  }
+
+  function dpRenderCard() {
+    const e = dpEls();
+    const q = dpSelectedQuestion();
+    if (!q) {
+      e.card.hidden = true;
+      e.card.replaceChildren();
+      return;
+    }
+    const done = q.status === "answered";
+    const translated = q.display !== q.question;
+    e.card.hidden = false;
+    e.card.innerHTML = `
+      <article class="dp-qcard" tabindex="-1" aria-labelledby="dp-qtext">
+        <div class="dp-qtop">
+          <span class="dp-lozenge ${done ? "done" : "open"}">${done ? "Answered" : "Open"}</span>
+          <span class="dp-qnum">Question #${esc(String(q.id))}</span>
+          <button type="button" class="icon-btn sm" id="dp-qclose" title="Close (Esc)" aria-label="Close question"><svg><use href="#i-close"/></svg></button>
+        </div>
+        <p class="dp-qtext clamped" id="dp-qtext"${translated ? ' lang="zh-Hant-HK"' : ""}>${esc(q.display)}</p>
+        <button type="button" class="dp-more" id="dp-more" hidden>Show full text</button>
+        ${q.outside ? `<p class="dp-qnote">This question's evidence (${esc(q.stamp)}) is outside this day's 04:00 to 04:00 window, so only its own evidence frame can be shown here.</p>` : ""}
+        ${translated ? `<details class="dp-orig"><summary>Show original text</summary><p lang="en">${esc(q.question)}</p></details>` : ""}
+        <div class="dp-ctx" role="group" aria-labelledby="dp-ctx-label">
+          <div class="dp-ctx-head">
+            <span class="dp-k" id="dp-ctx-label">Context</span>
+            <button type="button" class="dp-mini" id="dp-anchor" title="Back to this question's evidence frame" aria-label="Back to the evidence frame, ${dpClock(q.at, true)}"><svg aria-hidden="true"><use href="#i-anchor"/></svg><span>${dpClock(q.at, true)}</span></button>
+          </div>
+          <div class="dp-ctx-jumps">
+            <button type="button" class="dp-mini" data-step="-10">&minus;5 min</button>
+            <button type="button" class="dp-mini" data-step="-2">&minus;1 min</button>
+            <button type="button" class="dp-mini" data-step="2">+1 min</button>
+            <button type="button" class="dp-mini" data-step="10">+5 min</button>
+          </div>
+        </div>
+        <label class="dp-lbl" for="dp-answer">Your answer</label>
+        <textarea class="dp-answer" id="dp-answer" rows="3" placeholder="Describe what you were working on"></textarea>
+        <div class="dp-qactions">
+          <button type="button" class="ts-btn primary" id="dp-submit"></button>
+          <span class="dp-note" id="dp-note" role="status"></span>
+          <span class="dp-alert" id="dp-alert" role="alert" hidden></span>
+        </div>
+      </article>`;
+    const text = $("#dp-qtext");
+    const more = $("#dp-more");
+    let expanded = false;
+    const applyClamp = () => {
+      const overflows = text.scrollHeight > text.clientHeight + 1;
+      text.classList.toggle("clamped", !expanded);
+      text.classList.toggle("expanded", expanded);
+      more.hidden = !expanded && !overflows;
+      more.textContent = expanded ? "Show less" : "Show full text";
+    };
+    more.addEventListener("click", () => { expanded = !expanded; applyClamp(); });
+    applyClamp();
+    $("#dp-qclose").addEventListener("click", () => dpCloseCard(true));
+    e.card.querySelectorAll(".dp-mini[data-step]").forEach((btn) =>
+      btn.addEventListener("click", () => dpStep(Number(btn.dataset.step))));
+    $("#dp-anchor").addEventListener("click", () => {
+      dpSetPlaying(false);
+      dpSetSlot(q.slot, q.id);
+    });
+    const answer = $("#dp-answer");
+    answer.value = dp.drafts.get(q.id) ?? q.answer;
+    answer.addEventListener("input", () => {
+      if (answer.value === q.answer) dp.drafts.delete(q.id); else dp.drafts.set(q.id, answer.value);
+      dpCardMessages();
+      dpSyncSubmit();
+    });
+    $("#dp-submit").addEventListener("click", dpSubmitAnswer);
+    dpSyncSubmit();
+    dpRenderContext();
+  }
+
+  function dpOpenQuestion(q, moveFocus) {
+    dpSetPlaying(false);
+    dp.selected = q.id;
+    dpSetSlot(q.slot, q.id);
+    dpHideTip();
+    dpRenderCard();
+    dp.model.questions.forEach(dpRefreshPin);
+    if (moveFocus) $(".dp-qcard")?.focus();
+  }
+
+  function dpCloseCard(refocus) {
+    const pin = dp.selected === null ? null : dp.pins.get(dp.selected);
+    dp.selected = null;
+    dpRenderCard();
+    if (dp.model) dp.model.questions.forEach(dpRefreshPin);
+    if (refocus && pin) pin.focus();
+  }
+
+  async function dpSubmitAnswer() {
+    const q = dpSelectedQuestion();
+    const answer = $("#dp-answer");
+    if (!q || !answer || dp.saving) return;
+    const text = answer.value.trim();
+    if (!text) {
+      dpCardMessages("", "Write an answer first. The hub doesn't save an empty one.");
+      answer.focus();
+      return;
+    }
+    dp.saving = true;
+    dpSyncSubmit();
+    dpCardMessages();
+    let failure = null;
+    try {
+      const res = await fetch(`/api/timesheet/questions/${q.id}/answer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ answer: text }),
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const updated = await res.json();
+      q.status = "answered";
+      q.answer = updated?.answer ?? text;
+      dp.drafts.delete(q.id);
+    } catch (err) {
+      failure = err;
+    }
+    dp.saving = false;
+    if (failure) {
+      dpCardMessages("", failure.message === "HTTP 404"
+        ? "This question is no longer on the hub. A newer compile may have replaced it."
+        : "The hub didn't save the answer. Your text is kept here, so you can try again.");
+      dpSyncSubmit();
+      return;
+    }
+    dpRenderCard();
+    $("#dp-note").textContent = "Answer saved.";
+    $("#dp-answer").focus();
+    dpRefreshPin(q);
+    dpRenderStats();
+    refreshTsQuestions();
+  }
+
+  function dpAnnounce(text) {
+    const el = dpEls().status;
+    el.textContent = "";
+    setTimeout(() => { el.textContent = text; }, 30);
+  }
+
+  function dpTipContent(title, status, body, foot) {
+    const e = dpEls();
+    const frag = document.createDocumentFragment();
+    const head = dpNode("span", "dp-tip-head");
+    head.append(dpNode("b", "", title));
+    if (status) head.append(document.createTextNode(" · "), dpNode("span", "dp-tip-status " + status, status === "done" ? "Answered" : "Open"));
+    frag.append(head, dpNode("span", "dp-tip-body", body));
+    if (foot) frag.append(dpNode("span", "dp-tip-foot", foot));
+    e.tip.replaceChildren(frag);
+  }
+
+  function dpTipShow(centerX, top, bottom) {
+    const e = dpEls();
+    clearTimeout(dp.hideTimer);
+    e.tip.hidden = false;
+    e.tip.style.left = "0px";
+    const width = e.tip.getBoundingClientRect().width;
+    const height = e.tip.getBoundingClientRect().height;
+    const x = Math.min(Math.max(8, centerX - width / 2), window.innerWidth - width - 8);
+    const above = top - height - 8;
+    e.tip.style.left = Math.round(x) + "px";
+    e.tip.style.top = Math.round(above >= 8 ? above : bottom + 8) + "px";
+  }
+
+  function dpHideTip() {
+    clearTimeout(dp.hideTimer);
+    dpEls().tip.hidden = true;
+  }
+
+  function dpHideTipSoon() {
+    clearTimeout(dp.hideTimer);
+    dp.hideTimer = setTimeout(() => {
+      if (!dpEls().tip.matches(":hover")) dpEls().tip.hidden = true;
+    }, 140);
+  }
+
+  function dpPinTip(q, btn) {
+    const r = btn.getBoundingClientRect();
+    dpTipContent((q.outside ? "" : dpDayPrefix(q.at)) + dpClock(q.at, true),
+      q.status === "answered" ? "done" : "open", q.display,
+      dp.selected === q.id ? "" : "Click or press Enter to open");
+    dpTipShow(r.left + r.width / 2, r.top + 6, r.bottom);
+  }
+
+  function dpTrackTip(ev) {
+    const e = dpEls(), m = dp.model;
+    if (dp.phase !== "ready") return;
+    const rect = e.tl.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left - DP.PAD) / (rect.width - 2 * DP.PAD)));
+    const slot = dpClampSlot(Math.round(ratio * (DP.SLOTS - 1)));
+    const st = dpStateAt(slot * DP.SLOT_S);
+    const parts = [];
+    if (m.slotFrame[slot] < 0) parts.push("no frame");
+    if (st.app) parts.push(st.app);
+    if (st.meeting) parts.push("in a meeting");
+    if (st.afk) parts.push("away");
+    dpTipContent(dpClockLabel(slot * DP.SLOT_S), "", parts.join(" · ") || "no activity", "");
+    dpTipShow(ev.clientX, rect.top, rect.bottom);
+  }
+
+  function dpSetPhase(phase) {
+    const e = dpEls();
+    dp.phase = phase;
+    const ready = phase === "ready";
+    const hasFrames = ready && dp.model.firstSlot >= 0;
+    e.root.classList.toggle("is-loading", phase === "loading");
+    e.root.setAttribute("aria-busy", String(phase === "loading"));
+    e.transport.hidden = !ready && phase !== "loading";
+    e.wellbar.hidden = !ready;
+    e.play.disabled = !hasFrames;
+    e.first.disabled = !hasFrames;
+    e.last.disabled = !hasFrames;
+    e.scrub.disabled = !ready;
+    e.speedButtons.forEach((b) => { b.disabled = !hasFrames; });
+    if (!ready) dpClearFrame();
+    if (phase === "loading") dpPane("loading");
+    else if (phase === "empty") dpPane("empty");
+    else if (phase === "error") dpPane("error");
+    else dpPane(null);
+  }
+
+  function dpApply(payload, quiet) {
+    const m = buildDayModel(payload);
+    dp.model = m;
+    dp.day = m.day;
+    if (!quiet && dp.slot < 0) dp.slot = m.firstSlot >= 0 ? m.firstSlot : 0;
+    if (dp.selected !== null && !m.questions.some((q) => q.id === dp.selected)) dp.selected = null;
+    if (dp.evidenceFor !== null && !m.questions.some((q) => q.id === dp.evidenceFor)) dp.evidenceFor = null;
+    dpSetPhase(m.empty ? "empty" : "ready");
+    dpRenderTimeline();
+    dpRenderLegend();
+    dpRenderStats();
+    dpRenderCursor();
+    dpRenderCard();
+    dpSchedulePreload();
+    if (!quiet) dpAnnounce(m.empty ? "Nothing recorded on " + m.day : "Day " + m.day + " loaded");
+  }
+
+  async function refreshDayPlayer(opts) {
+    const day = state.tsSelectedDay;
+    const e = dpEls();
+    if (!day) return;
+    const quiet = !!(opts && opts.quiet) && dp.day === day && dp.phase === "ready";
+    const token = ++dp.req;
+    if (!quiet) {
+      const sameDay = dp.day === day;
+      cancelAnimationFrame(dp.raf);
+      dp.playing = false;
+      dpSyncPlay();
+      dpHideTip();
+      dp.day = day;
+      dp.model = null;
+      dp.cache.clear();
+      dp.queue = [];
+      dp.evidenceCache.clear();
+      dp.metaKey = null;
+      dp.evidenceFor = null;
+      if (!sameDay) {
+        dp.slot = -1;
+        dp.selected = null;
+      }
+      dpSetPhase("loading");
+      dpRenderStats();
+      for (const el of [e.legend, e.pins, e.ruler, e.gaps, e.laneMeet, e.laneAfk, e.laneApps]) el.replaceChildren();
+      dpRenderCard();
+    }
+    e.date.value = day;
+    try {
+      const payload = await fetchJSON(`/api/timesheet/playback/${day}`);
+      if (token !== dp.req) return;
+      dpApply(payload, quiet);
+    } catch (err) {
+      if (token !== dp.req || quiet) return;
+      dp.loadError = err.status ? "http" : "network";
+      dpSetPhase("error");
+      dpAnnounce("Couldn't load " + day);
+    }
+  }
+
+  function pauseDayPlayer() {
+    if (dp.playing) dpSetPlaying(false);
+    dpHideTip();
+  }
+
+  function selectTsDay(day) {
+    if (!/^\d{4}-\d\d-\d\d$/.test(day)) {
+      dpEls().date.value = state.tsSelectedDay || "";
+      return;
+    }
+    state.tsSelectedDay = day;
+    const [first, last] = tsMonthRange(state.tsMonthAnchor);
+    if (day < isoDate(first) || day > isoDate(last)) {
+      const [y, m] = day.split("-").map(Number);
+      state.tsMonthAnchor = new Date(y, m - 1, 1);
+      refreshTsDays();
+    } else {
+      renderTsDays();
+    }
+    refreshTsDay();
+    refreshDayPlayer();
+  }
+
+  function dayPlayerQuestionChanged() {
+    refreshDayPlayer({ quiet: true });
+  }
+
+  function dpOnKeydown(event) {
+    if (state.view !== "ts" || dp.phase !== "ready") return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Escape") {
+      if (!dpEls().tip.hidden) { dpHideTip(); return; }
+      const active = document.activeElement;
+      if (dp.selected !== null && dpEls().card.contains(active) && active.id !== "dp-answer") dpCloseCard(true);
+      return;
+    }
+    const target = event.target;
+    if (target instanceof Element && target.id === "dp-scrub") {
+      if ((event.key === " " || event.key === "Spacebar") && !event.repeat) { event.preventDefault(); dpToggle(); }
+      return;
+    }
+    if (target instanceof Element && target.closest(DP.INTERACTIVE)) return;
+    if (event.key === " " || event.key === "Spacebar") {
+      if (event.repeat) return;
+      event.preventDefault();
+      dpToggle();
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      dpStep(event.key === "ArrowLeft" ? -1 : 1);
+    }
+  }
+
+  function wireDayPlayer() {
+    const e = dpEls();
+    e.play.addEventListener("click", dpToggle);
+    e.first.addEventListener("click", () => dpStep(dp.model.firstSlot - dp.slot));
+    e.last.addEventListener("click", () => dpStep(dp.model.lastSlot - dp.slot));
+    e.scrub.addEventListener("pointerdown", () => dpSetPlaying(false));
+    e.scrub.addEventListener("pointermove", (ev) => { if (ev.pointerType !== "touch") dpTrackTip(ev); });
+    e.scrub.addEventListener("pointerleave", dpHideTipSoon);
+    e.scrub.addEventListener("input", () => dpSetSlot(Number(e.scrub.value)));
+    e.speedButtons.forEach((btn) => btn.addEventListener("click", () => {
+      dp.speed = Number(btn.dataset.speed);
+      e.speedButtons.forEach((other) => other.setAttribute("aria-pressed", String(other === btn)));
+      dpSchedulePreload();
+      if (dp.playing) dpAnnounce("Speed " + dp.speed + " times");
+    }));
+    e.prevDay.addEventListener("click", () => { if (state.tsSelectedDay) selectTsDay(shiftIsoDate(state.tsSelectedDay, -1)); });
+    e.nextDay.addEventListener("click", () => { if (state.tsSelectedDay) selectTsDay(shiftIsoDate(state.tsSelectedDay, 1)); });
+    e.date.addEventListener("change", () => selectTsDay(e.date.value));
+    e.tip.addEventListener("pointerenter", () => clearTimeout(dp.hideTimer));
+    e.tip.addEventListener("pointerleave", dpHideTip);
+    document.addEventListener("keydown", dpOnKeydown);
+    new ResizeObserver(() => { dpBuildRuler(); dpLayoutPins(); }).observe(e.tl);
+  }
+
   // -------------------------------------------------------------- wiring
 
   function wire() {
@@ -1080,6 +2219,7 @@
       refreshTsDays();
       refreshTsDay();
       refreshTsQuestions();
+      refreshDayPlayer();
     });
     $("#ts-approve-all").addEventListener("click", approveAllDay);
     $("#ts-show-all").addEventListener("change", (e) => {
@@ -1124,6 +2264,7 @@
       if (e.ctrlKey && e.key === "3") { e.preventDefault(); showView("ts"); }
     });
     window.addEventListener("hashchange", () => showView(viewFromHash()));
+    wireDayPlayer();
   }
 
   function init() {
