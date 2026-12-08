@@ -77,7 +77,13 @@
 //! - `GET  /api/timesheet/vocab` - the Cubewise template vocabulary
 //!   (same loader as worker + export) backing the review dropdowns.
 //! - `GET  /api/timesheet/frame/{sha16}?date=` - an analysed frame as JPEG
-//!   bytes, the review rows' evidence thumbnails (issue #47).
+//!   bytes, the review rows' evidence thumbnails (issue #47); when no
+//!   analysis row matches, the day's raw `media` rows serve the captured
+//!   frame instead (issue #106 playback).
+//! - `GET  /api/timesheet/playback/{day}` - the day player feed (issue
+//!   #106): frames (sampled, from disk), meetings, AFK spans, per-app
+//!   window spans and the day's questions over the 04:00-to-next-day-04:00
+//!   window; empty day = 200 with empty arrays.
 //!
 //! All `/api/timesheet` endpoints follow the open `/api` precedent
 //! (issue #44): the hub is single-owner and tailnet-only, so owner-facing

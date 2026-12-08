@@ -487,7 +487,7 @@ async fn api_retention(State(state): State<AppState>) -> Response {
 
 // ----------------------------------------------------------------- time utils
 
-fn parse_instant(ts: &str) -> Result<DateTime<FixedOffset>, CoreError> {
+pub(crate) fn parse_instant(ts: &str) -> Result<DateTime<FixedOffset>, CoreError> {
     DateTime::parse_from_rfc3339(ts)
         .map_err(|e| CoreError::Validation(format!("bad timestamp '{ts}': {e}")))
 }
@@ -508,7 +508,7 @@ fn local_day_bounds_rfc3339(from: NaiveDate, to: NaiveDate) -> (String, String) 
 /// Interpret a naive local time in the server's timezone, tolerating DST
 /// transitions (fall-back: take the earliest; spring-forward gap: fall back
 /// to interpreting the wall clock as UTC).
-fn map_local(naive: NaiveDateTime) -> DateTime<FixedOffset> {
+pub(crate) fn map_local(naive: NaiveDateTime) -> DateTime<FixedOffset> {
     Local
         .from_local_datetime(&naive)
         .earliest()
