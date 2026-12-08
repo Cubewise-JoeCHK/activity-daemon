@@ -101,7 +101,21 @@
 //! - `GET /api/timesheet/frame/{sha16}?date=YYYY-MM-DD` - the analysed
 //!   frame with that content-hash prefix as JPEG bytes (the review rows'
 //!   evidence thumbnails; same media-root resolution rules as the
-//!   question evidence endpoint).
+//!   question evidence endpoint). When no `frame-analysis` row matches,
+//!   the day's raw `media` index rows are consulted as a fallback (issue
+//!   #106 playback), so any captured frame serves - analysed or not.
+//!
+//! Day player feed (issue #106, parent #105):
+//! - `GET /api/timesheet/playback/{day}` - everything the day player UI
+//!   needs for one day in a single read: `frames` (`{ts, url}`, the day's
+//!   raw frame files from disk, sampled so consecutive entries stay <= 30s
+//!   apart, `url` pointing at the frame route above), `meetings`
+//!   (`{start, end}` from `meeting-audio` start/stop pairs), `afk`
+//!   (`{start, end}` episodes), `windows` (`{start, end, app}` sessions
+//!   merged per app) and `questions` (the day's `ts_questions`, pin
+//!   shape with `display_question`). The day window is 04:00 to next-day
+//!   04:00 server-local (the approved #105 timeline): tails past midnight
+//!   belong to the previous day. An empty day is a 200 with empty arrays.
 //!
 //! Token policy (issues #44/#45/#47): the owner review writes (answer,
 //! draft regenerate/edit, approve) follow the same open precedent as the
@@ -116,13 +130,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use activity_core::{CoreError, Db, EventRow, BUCKET_AFK, BUCKET_WINDOW};
+use activity_core::{CoreError, Db, EventRow, BUCKET_AFK, BUCKET_MEDIA, BUCKET_WINDOW};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
-use chrono::{DateTime, Local, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
+use chrono::{
+    DateTime, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveTime, SecondsFormat,
+    TimeZone, Utc,
+};
 use refiner_timesheet::{
     current_draft_from_row, export_month_bytes, parse_day, parse_month, plan_day, store_day,
     superseded_question_ids, BlockTitler, CubewiseVocab, DayInput, DraftActivity, HeuristicTitler,
@@ -133,6 +150,7 @@ use refiner_timesheet::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::web::{map_local, parse_instant};
 use crate::{bad_request, internal_error, json_response, valid_component, AppState};
 
 /// Routes for the question queue, the month-end export, the daily
@@ -175,6 +193,7 @@ pub fn timesheet_router() -> Router<AppState> {
         .route("/api/timesheet/days", get(api_days))
         .route("/api/timesheet/vocab", get(api_vocab))
         .route("/api/timesheet/frame/{sha}", get(api_frame))
+        .route("/api/timesheet/playback/{day}", get(api_playback))
 }
 
 // ------------------------------------- GET/POST /api/timesheet/draft
@@ -1749,8 +1768,12 @@ fn frame_bytes(
             break;
         }
     }
-    let Some(frame_path) = frame_path else {
-        return Ok(Err(not_found(format!("no frame analysis {sha} on {day}"))));
+    let frame_path = match frame_path {
+        Some(path) => path,
+        None => match media_frame_path(db, day, sha)? {
+            Some(path) => path,
+            None => return Ok(Err(not_found(format!("no frame {sha} on {day}")))),
+        },
     };
     let path = match resolve_frame_path(media_dir, &frame_path) {
         Some(path) => path,
@@ -1768,6 +1791,357 @@ fn frame_bytes(
             frame_path
         ))),
     })
+}
+
+/// The raw captured frame with content-hash prefix `sha` (issue #106):
+/// the day's `media` index rows carry `path` for every file the watcher
+/// wrote, analysed or not. Only consulted after the `frame-analysis`
+/// search misses, so the review thumbnails' behavior is unchanged.
+fn media_frame_path(
+    db: &Arc<Mutex<Db>>,
+    day: NaiveDate,
+    sha: &str,
+) -> Result<Option<String>, CoreError> {
+    let (from, to) = local_day_bounds(day)?;
+    let rows = {
+        let db = db
+            .lock()
+            .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
+        db.query_event_rows_in(Some(BUCKET_MEDIA), None, Some(&from), Some(&to))?
+    };
+    for row in &rows {
+        if !row_in_day(row, day) {
+            continue;
+        }
+        let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
+        };
+        if data.get("kind").and_then(Value::as_str) != Some("frame") {
+            continue;
+        }
+        if data.get("sha16").and_then(Value::as_str) == Some(sha) {
+            return Ok(data.get("path").and_then(Value::as_str).map(str::to_string));
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------- GET /api/timesheet/playback/{day} (#106)
+
+/// Sampling cap for the playback frame strip: consecutive entries stay
+/// within this many seconds of each other.
+const PLAYBACK_MAX_FRAME_GAP_S: i64 = 30;
+
+/// The playback day runs 04:00 to next-day 04:00, server-local (the
+/// approved #105 timeline): tails past midnight belong to the previous day.
+const PLAYBACK_DAY_START_HOUR: u32 = 4;
+
+/// The client recorder's meeting bucket: `state: "start"` / `"stop"` pairs.
+const BUCKET_MEETING_AUDIO: &str = "meeting-audio";
+
+async fn api_playback(State(state): State<AppState>, AxumPath(day): AxumPath<String>) -> Response {
+    if !valid_component(&day) {
+        return bad_request("day must be YYYY-MM-DD");
+    }
+    let day = match parse_day(&day) {
+        Ok(day) => day,
+        Err(e) => return bad_request(e),
+    };
+    let outcome = tokio::task::spawn_blocking(move || playback_payload(&state, day)).await;
+    match outcome {
+        Ok(Ok(payload)) => json_response(StatusCode::OK, payload),
+        Ok(Err(e)) => internal_error(e),
+        Err(e) => internal_error(format!("playback task failed: {e}")),
+    }
+}
+
+/// RFC3339 bounds covering the playback window (server-local 04:00 to
+/// next-day 04:00); exact membership is [`in_playback_day`].
+fn playback_day_bounds(day: NaiveDate) -> Result<(String, String), CoreError> {
+    let boundary = |d: NaiveDate| -> Result<DateTime<FixedOffset>, CoreError> {
+        let naive = d
+            .and_hms_opt(PLAYBACK_DAY_START_HOUR, 0, 0)
+            .expect("04:00:00 is valid");
+        Ok(map_local(naive))
+    };
+    let next = day
+        .succ_opt()
+        .ok_or_else(|| CoreError::Validation(format!("date {day} has no successor")))?;
+    Ok((boundary(day)?.to_rfc3339(), boundary(next)?.to_rfc3339()))
+}
+
+/// Playback-day membership (server-local): the day's own instants from
+/// 04:00 on plus next-day instants before 04:00 - everything else belongs
+/// to the neighbouring day.
+fn in_playback_day_ts(ts: DateTime<FixedOffset>, day: NaiveDate) -> bool {
+    let local = ts.with_timezone(&Local);
+    let day_start =
+        NaiveTime::from_hms_opt(PLAYBACK_DAY_START_HOUR, 0, 0).expect("04:00:00 is valid");
+    if local.date_naive() == day {
+        local.time() >= day_start
+    } else if Some(local.date_naive()) == day.succ_opt() {
+        local.time() < day_start
+    } else {
+        false
+    }
+}
+
+/// String form of [`in_playback_day_ts`] for stored row timestamps;
+/// unparseable stamps never belong.
+fn in_playback_day(ts: &str, day: NaiveDate) -> bool {
+    DateTime::parse_from_rfc3339(ts)
+        .map(|parsed| in_playback_day_ts(parsed, day))
+        .unwrap_or(false)
+}
+
+/// One raw frame file under `media/frames/`, ready for the player strip.
+#[derive(Clone)]
+struct PlaybackFrame {
+    ts: DateTime<FixedOffset>,
+    url: String,
+}
+
+/// Parse `HHMMSS_<monitor>_<sha16>.jpg` (the watcher-screen layout) into
+/// its capture time and frame route. `dir_day` is the file's own
+/// directory date (the route's `date=` argument); malformed names return
+/// `None` and are skipped.
+fn parse_frame_filename(filename: &str, dir_day: NaiveDate) -> Option<PlaybackFrame> {
+    let (hhmmss, rest) = filename.split_once('_')?;
+    let (monitor, sha_jpg) = rest.rsplit_once('_')?;
+    let sha = sha_jpg.strip_suffix(".jpg")?;
+    let time = NaiveTime::parse_from_str(hhmmss, "%H%M%S").ok()?;
+    if !valid_component(monitor) || !valid_sha16(sha) {
+        return None;
+    }
+    Some(PlaybackFrame {
+        ts: map_local(dir_day.and_time(time)),
+        url: format!(
+            "/api/timesheet/frame/{sha}?date={}",
+            dir_day.format("%Y-%m-%d")
+        ),
+    })
+}
+
+/// Greedy downsampling of sorted capture times: keep the first, then
+/// always defer to the last frame still within `max_gap_s` of the last
+/// kept one. A wider step is only taken where the source itself has no
+/// file within reach (a capture hole), so sampling never widens a gap the
+/// raw files could close. The final in-reach frame is kept so the strip
+/// ends on the day's last capture.
+fn sample_frame_indices(times: &[DateTime<FixedOffset>], max_gap_s: i64) -> Vec<usize> {
+    let mut picked: Vec<usize> = Vec::new();
+    let mut candidate: Option<usize> = None;
+    for (index, &ts) in times.iter().enumerate() {
+        match picked.last().copied() {
+            None => picked.push(index),
+            Some(last) => {
+                if (ts - times[last]).num_seconds() <= max_gap_s {
+                    candidate = Some(index);
+                    continue;
+                }
+                if let Some(last_in_reach) = candidate.take() {
+                    picked.push(last_in_reach);
+                    if (ts - times[last_in_reach]).num_seconds() <= max_gap_s {
+                        candidate = Some(index);
+                        continue;
+                    }
+                }
+                picked.push(index);
+            }
+        }
+    }
+    if let Some(last_in_reach) = candidate {
+        picked.push(last_in_reach);
+    }
+    picked
+}
+
+/// The day's raw frame files from disk: the day's directory plus the
+/// next-day early-morning files, only files that exist (the walk itself),
+/// sorted ascending, sampled so consecutive entries stay within
+/// [`PLAYBACK_MAX_FRAME_GAP_S`]. Times are the file paths' wall clock in
+/// the server's local offset - hub and owner devices share the timezone.
+fn playback_frames(media_dir: &Path, day: NaiveDate) -> Vec<PlaybackFrame> {
+    let mut found: Vec<PlaybackFrame> = Vec::new();
+    for dir_day in [Some(day), day.succ_opt()].into_iter().flatten() {
+        let dir = media_dir
+            .join("frames")
+            .join(dir_day.format("%Y").to_string())
+            .join(dir_day.format("%m").to_string())
+            .join(dir_day.format("%d").to_string());
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Some(frame) = parse_frame_filename(&name, dir_day) {
+                found.push(frame);
+            }
+        }
+    }
+    found.retain(|frame| in_playback_day_ts(frame.ts, day));
+    found.sort_by_key(|frame| frame.ts);
+    let times: Vec<DateTime<FixedOffset>> = found.iter().map(|frame| frame.ts).collect();
+    sample_frame_indices(&times, PLAYBACK_MAX_FRAME_GAP_S)
+        .into_iter()
+        .filter_map(|index| found.get(index).cloned())
+        .collect()
+}
+
+/// Meeting spans from `meeting-audio` start/stop pairs: each
+/// `state: "start"` pairs with the next `state: "stop"`; a start without
+/// a stop inside the window (still recording, or the stop fell outside)
+/// collapses to a zero-length span; orphan stops are ignored.
+fn meeting_spans(rows: &[EventRow], day: NaiveDate) -> Vec<Value> {
+    let mut spans = Vec::new();
+    let mut open_start: Option<String> = None;
+    for row in rows {
+        if !in_playback_day(&row.ts_start, day) {
+            continue;
+        }
+        let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
+        };
+        match data.get("state").and_then(Value::as_str) {
+            Some("start") => open_start = Some(row.ts_start.clone()),
+            Some("stop") => {
+                if let Some(start) = open_start.take() {
+                    spans.push(json!({ "start": start, "end": row.ts_start }));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = open_start {
+        spans.push(json!({ "start": start, "end": start }));
+    }
+    spans
+}
+
+/// AFK episodes from the `afk-watcher` bucket: the `state: "active"` row
+/// carries the episode start and length (the paired zero-length
+/// `state: "afk"` marker is ignored - the calendar read applies the same
+/// rule); `end` = start + duration.
+fn afk_spans(rows: &[EventRow], day: NaiveDate) -> Result<Vec<Value>, CoreError> {
+    let mut spans = Vec::new();
+    for row in rows {
+        if !in_playback_day(&row.ts_start, day) {
+            continue;
+        }
+        let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
+        };
+        if data.get("state").and_then(Value::as_str) != Some("active") {
+            continue;
+        }
+        let start = parse_instant(&row.ts_start)?;
+        let end = (start + ChronoDuration::seconds(row.duration_s as i64)).to_rfc3339();
+        spans.push(json!({ "start": row.ts_start, "end": end }));
+    }
+    Ok(spans)
+}
+
+/// Window sessions from the `window-watcher` bucket, aggregated per app:
+/// same-app sessions that touch or overlap merge into one span (true
+/// gaps between app switches stay), `title` dropped (optional - the band
+/// only colours apps). Output ordered by start.
+fn window_app_spans(rows: &[EventRow], day: NaiveDate) -> Result<Vec<Value>, CoreError> {
+    let mut sessions: Vec<(String, DateTime<FixedOffset>, DateTime<FixedOffset>)> = Vec::new();
+    for row in rows {
+        if !in_playback_day(&row.ts_start, day) {
+            continue;
+        }
+        let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
+        };
+        let Some(app) = data.get("app").and_then(Value::as_str) else {
+            continue;
+        };
+        let start = parse_instant(&row.ts_start)?;
+        let end = start + ChronoDuration::seconds(row.duration_s as i64);
+        sessions.push((app.to_string(), start, end));
+    }
+    sessions.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut merged: Vec<(String, DateTime<FixedOffset>, DateTime<FixedOffset>)> = Vec::new();
+    for (app, start, end) in sessions {
+        match merged.last_mut() {
+            Some((last_app, _, last_end)) if last_app == &app && start <= *last_end => {
+                if end > *last_end {
+                    *last_end = end;
+                }
+            }
+            _ => merged.push((app, start, end)),
+        }
+    }
+    merged.sort_by_key(|(_, start, _)| *start);
+    Ok(merged
+        .into_iter()
+        .map(|(app, start, end)| {
+            json!({
+                "start": start.to_rfc3339(),
+                "end": end.to_rfc3339(),
+                "app": app,
+            })
+        })
+        .collect())
+}
+
+/// The day's questions in the pin shape: first evidence ts as the seek
+/// target (from the stored `evidence_json`), `display_question` rendered
+/// per issue #98, every status (the player colours open vs answered).
+fn playback_question_payload(question: &TsQuestion) -> Value {
+    json!({
+        "id": question.id,
+        "ts": question.evidence.first().map(|frame| frame.ts.clone()),
+        "question": question.question,
+        "display_question": render_display_question(&question.question),
+        "status": question.status.as_str(),
+        "answer": question.answer,
+    })
+}
+
+/// Everything the day player needs for one day in a single read (issue
+/// #106): frames from disk, meetings/AFK/window spans and the day's
+/// questions, all over the 04:00-to-next-day-04:00 window. An empty day
+/// is a 200 with empty arrays.
+fn playback_payload(state: &AppState, day: NaiveDate) -> Result<Value, CoreError> {
+    let day_str = day.format("%Y-%m-%d").to_string();
+    let (from, to) = playback_day_bounds(day)?;
+    let (meeting_rows, afk_rows, window_rows) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
+        let meetings =
+            db.query_event_rows_in(Some(BUCKET_MEETING_AUDIO), None, Some(&from), Some(&to))?;
+        let afk = db.query_event_rows_in(Some(BUCKET_AFK), None, Some(&from), Some(&to))?;
+        let windows = db.query_event_rows_in(Some(BUCKET_WINDOW), None, Some(&from), Some(&to))?;
+        (meetings, afk, windows)
+    };
+    let questions = {
+        let store = state
+            .ts_questions
+            .lock()
+            .map_err(|_| CoreError::Config("question store lock poisoned".to_string()))?;
+        store.list_questions_on_day(StatusFilter::All, &day_str)?
+    };
+    let frames = playback_frames(state.media_dir(), day);
+    Ok(json!({
+        "day": day_str,
+        "frames": frames
+            .iter()
+            .map(|frame| json!({ "ts": frame.ts.to_rfc3339(), "url": frame.url }))
+            .collect::<Vec<_>>(),
+        "meetings": meeting_spans(&meeting_rows, day),
+        "afk": afk_spans(&afk_rows, day)?,
+        "windows": window_app_spans(&window_rows, day)?,
+        "questions": questions
+            .iter()
+            .map(playback_question_payload)
+            .collect::<Vec<_>>(),
+    }))
 }
 
 #[cfg(test)]
@@ -3121,5 +3495,501 @@ mod tests {
             !day_has_current_drafts(&state, issue99_day()).expect("draft check"),
             "the failed pass wrote nothing - the next tick re-compiles instead of skipping"
         );
+    }
+
+    // ---------------------------------- playback endpoint (issue #106)
+
+    const PLAYBACK_DAY: &str = "2026-11-06";
+
+    /// The on-disk frame directory for `day` under the temp media root
+    /// (`frames/YYYY/MM/DD/`, the watcher-screen layout).
+    fn frame_fixture_dir(media_dir: &Path, day: &str) -> PathBuf {
+        media_dir
+            .join("frames")
+            .join(&day[..4])
+            .join(&day[5..7])
+            .join(&day[8..10])
+    }
+
+    /// One raw frame file fixture (`HHMMSS_DISPLAY1_{sha}.jpg`).
+    fn write_frame_file(media_dir: &Path, day: &str, hhmmss: &str, sha: &str) {
+        let dir = frame_fixture_dir(media_dir, day);
+        std::fs::create_dir_all(&dir).expect("frame dir");
+        std::fs::write(
+            dir.join(format!("{hhmmss}_DISPLAY1_{sha}.jpg")),
+            b"jpeg bytes",
+        )
+        .expect("frame file");
+    }
+
+    /// `media` bucket index row for a raw frame (the watcher-screen shape).
+    fn media_frame_row(ts: &str, rel_path: &str, sha: &str) -> EventEnvelope {
+        EventEnvelope {
+            bucket: BUCKET_MEDIA.to_string(),
+            timestamp: ts.to_string(),
+            duration_s: 0.0,
+            data: json!({
+                "kind": "frame",
+                "path": rel_path,
+                "bytes": 10,
+                "sha16": sha,
+                "monitor": "DISPLAY1",
+                "producer": "watcher-screen",
+            }),
+        }
+    }
+
+    /// One meeting-recorder event (`state: "start"` / `"stop"`).
+    fn meeting_row(ts: &str, state: &str, duration_s: f64) -> EventEnvelope {
+        EventEnvelope {
+            bucket: "meeting-audio".to_string(),
+            timestamp: ts.to_string(),
+            duration_s,
+            data: json!({
+                "state": state,
+                "detect_mode": "audio-session",
+                "process": "ms-teams.exe",
+                "source": "auto",
+                "trigger": "auto_ms-teams.exe",
+            }),
+        }
+    }
+
+    /// One AFK episode (the `state: "active"` row carries the length) plus
+    /// the paired zero-length marker, as the watcher writes them.
+    fn afk_rows(ts: &str, duration_s: f64) -> Vec<EventEnvelope> {
+        vec![
+            EventEnvelope {
+                bucket: BUCKET_AFK.to_string(),
+                timestamp: ts.to_string(),
+                duration_s: 0.0,
+                data: json!({ "state": "afk" }),
+            },
+            EventEnvelope {
+                bucket: BUCKET_AFK.to_string(),
+                timestamp: ts.to_string(),
+                duration_s,
+                data: json!({ "state": "active" }),
+            },
+        ]
+    }
+
+    fn window_row(ts: &str, duration_s: f64, app: &str, title: &str) -> EventEnvelope {
+        EventEnvelope {
+            bucket: BUCKET_WINDOW.to_string(),
+            timestamp: ts.to_string(),
+            duration_s,
+            data: json!({ "app": app, "title": title }),
+        }
+    }
+
+    async fn get_playback(app: Router, day: &str) -> axum::http::Response<Body> {
+        app.oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/timesheet/playback/{day}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response")
+    }
+
+    #[tokio::test]
+    async fn playback_empty_day_is_200_with_empty_arrays() {
+        let dir = ExportTempDir::new("playback-empty");
+        let state = AppState::open(&dir.0.join("activity.db"), dir.0.join("media")).expect("state");
+        let app = crate::build_router(state);
+        let response = get_playback(app, "2026-12-01").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = response_json(response).await;
+        assert_eq!(payload["day"], "2026-12-01");
+        for key in ["frames", "meetings", "afk", "windows", "questions"] {
+            assert_eq!(
+                payload[key].as_array().expect(key).len(),
+                0,
+                "{key} must be empty"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_normal_day_returns_every_array() {
+        let dir = ExportTempDir::new("playback-normal");
+        let media_dir = dir.0.join("media");
+        let state = AppState::open(&dir.0.join("activity.db"), media_dir.clone()).expect("state");
+
+        // Frame files: a 5s-cadence run 09:00:00-09:03:00, an evening file,
+        // a post-midnight tail - plus the excluded 03:00 head, the excluded
+        // next-day 05:00 tail, and one malformed file that must be skipped.
+        let hhmmss = |total_s: u32| {
+            format!(
+                "{:02}{:02}{:02}",
+                total_s / 3600,
+                (total_s % 3600) / 60,
+                total_s % 60
+            )
+        };
+        let run: Vec<String> = (0..=36).map(|n| hhmmss(9 * 3600 + n * 5)).collect();
+        for (n, stamp) in run.iter().enumerate() {
+            write_frame_file(&media_dir, PLAYBACK_DAY, stamp, &format!("{n:016x}"));
+        }
+        write_frame_file(&media_dir, PLAYBACK_DAY, "235950", &format!("{:016x}", 999));
+        write_frame_file(
+            &media_dir,
+            "2026-11-07",
+            "020000",
+            &format!("{:016x}", 1000),
+        );
+        write_frame_file(
+            &media_dir,
+            PLAYBACK_DAY,
+            "030000",
+            &format!("{:016x}", 1001),
+        );
+        write_frame_file(
+            &media_dir,
+            "2026-11-07",
+            "050000",
+            &format!("{:016x}", 1002),
+        );
+        std::fs::write(
+            frame_fixture_dir(&media_dir, PLAYBACK_DAY).join("broken.jpg"),
+            b"junk",
+        )
+        .expect("junk file");
+
+        // Meeting 10:00-10:30, AFK episode 11:00 (+10 min), window sessions:
+        // touching Code.exe hours merge into one span; Excel stands alone.
+        {
+            let db = state.db.lock().expect("db lock");
+            for envelope in [
+                // The index row of the first frame: its playback url must
+                // serve the file through the frame route's media fallback.
+                media_frame_row(
+                    &issue99_ts(PLAYBACK_DAY, 9, 0),
+                    "media/frames/2026/11/06/090000_DISPLAY1_0000000000000000.jpg",
+                    "0000000000000000",
+                ),
+                meeting_row(&issue99_ts(PLAYBACK_DAY, 10, 0), "start", 0.0),
+                meeting_row(&issue99_ts(PLAYBACK_DAY, 10, 30), "stop", 1800.0),
+            ]
+            .into_iter()
+            .chain(afk_rows(&issue99_ts(PLAYBACK_DAY, 11, 0), 600.0))
+            .chain([
+                window_row(
+                    &issue99_ts(PLAYBACK_DAY, 9, 0),
+                    3600.0,
+                    "Code.exe",
+                    "editor",
+                ),
+                window_row(
+                    &issue99_ts(PLAYBACK_DAY, 10, 0),
+                    1800.0,
+                    "Code.exe",
+                    "editor",
+                ),
+                window_row(
+                    &issue99_ts(PLAYBACK_DAY, 12, 0),
+                    600.0,
+                    "Excel.exe",
+                    "sheet",
+                ),
+                // Every fixture stamp is generated in the runner's local
+                // offset (issue99_ts): a fixed-offset row here would change
+                // server-local wall time - and window membership - on a
+                // UTC runner (the CI failure this replaces).
+                window_row(
+                    &issue99_ts("2026-11-07", 5, 0),
+                    600.0,
+                    "Chrome.exe",
+                    "out of window",
+                ),
+            ]) {
+                db.insert_event(&envelope, "owner-laptop").expect("insert");
+            }
+        }
+        {
+            let questions = state.ts_questions.lock().expect("question lock");
+            questions
+                .create_question(
+                    PLAYBACK_DAY,
+                    "What were you working on 11:00-11:10 (Code.exe)?",
+                    &[EvidenceFrame {
+                        frame_path: "media/frames/2026/11/06/110000_DISPLAY1_abc.jpg".to_string(),
+                        frame_sha16: "abc0000000000000".to_string(),
+                        ts: "2026-11-06T11:00:00+08:00".to_string(),
+                    }],
+                )
+                .expect("question");
+        }
+
+        let app = crate::build_router(state);
+        let payload = response_json(get_playback(app.clone(), PLAYBACK_DAY).await).await;
+        assert_eq!(payload["day"], PLAYBACK_DAY);
+
+        // Frames: sampled, ascending, 30s density inside the run, the
+        // post-midnight tail kept, the out-of-window files dropped.
+        let frames = payload["frames"].as_array().expect("frames");
+        let stamps: Vec<String> = frames
+            .iter()
+            .map(|f| f["ts"].as_str().expect("ts").to_string())
+            .collect();
+        assert_eq!(stamps.len(), 9, "sampled strip: {stamps:?}");
+        assert!(stamps[0].starts_with(&format!("{PLAYBACK_DAY}T09:00:00")));
+        assert!(stamps[6].starts_with(&format!("{PLAYBACK_DAY}T09:03:00")));
+        assert!(stamps[7].starts_with(&format!("{PLAYBACK_DAY}T23:59:50")));
+        assert!(stamps[8].starts_with("2026-11-07T02:00:00"));
+        for pair in stamps.windows(2) {
+            let a = chrono::DateTime::parse_from_rfc3339(&pair[0]).expect("ts");
+            let b = chrono::DateTime::parse_from_rfc3339(&pair[1]).expect("ts");
+            let gap = (b - a).num_seconds();
+            assert!(
+                gap <= 30 || gap > 600,
+                "sampling must not create mid-sized gaps: {pair:?}"
+            );
+        }
+        assert_eq!(
+            frames[0]["url"],
+            json!("/api/timesheet/frame/0000000000000000?date=2026-11-06")
+        );
+
+        // The url serves the actual file through the frame route (raw
+        // media fallback - no frame-analysis row exists here).
+        let url = frames[0]["url"].as_str().expect("url").to_string();
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(url)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_bytes(response).await, b"jpeg bytes".to_vec());
+
+        // Meetings: the start/stop pair, with the original stamps.
+        assert_eq!(
+            payload["meetings"],
+            json!([{
+                "start": issue99_ts(PLAYBACK_DAY, 10, 0),
+                "end": issue99_ts(PLAYBACK_DAY, 10, 30),
+            }])
+        );
+
+        // AFK: the episode span; the zero-length marker ignored.
+        assert_eq!(
+            payload["afk"],
+            json!([{
+                "start": issue99_ts(PLAYBACK_DAY, 11, 0),
+                "end": issue99_ts(PLAYBACK_DAY, 11, 10),
+            }])
+        );
+
+        // Windows: touching Code.exe sessions merged; ordered by start.
+        assert_eq!(
+            payload["windows"],
+            json!([
+                {
+                    "start": issue99_ts(PLAYBACK_DAY, 9, 0),
+                    "end": issue99_ts(PLAYBACK_DAY, 10, 30),
+                    "app": "Code.exe",
+                },
+                {
+                    "start": issue99_ts(PLAYBACK_DAY, 12, 0),
+                    "end": issue99_ts(PLAYBACK_DAY, 12, 10),
+                    "app": "Excel.exe",
+                },
+            ])
+        );
+
+        // Questions: the pin shape with display prompt and evidence ts.
+        let questions = payload["questions"].as_array().expect("questions");
+        assert_eq!(questions.len(), 1);
+        assert_eq!(
+            questions[0]["display_question"],
+            "11:00-11:10（Code.exe）這段時間你在處理什麼工作？"
+        );
+        assert_eq!(questions[0]["ts"], "2026-11-06T11:00:00+08:00");
+        assert_eq!(questions[0]["status"], "open");
+        assert_eq!(questions[0]["answer"], Value::Null);
+        assert!(questions[0]["id"].as_i64().expect("id") > 0);
+    }
+
+    #[tokio::test]
+    async fn playback_attributes_post_midnight_events_to_previous_day() {
+        let dir = ExportTempDir::new("playback-overnight");
+        let state = AppState::open(&dir.0.join("activity.db"), dir.0.join("media")).expect("state");
+        let prev = PLAYBACK_DAY;
+        let next = "2026-11-07";
+        {
+            let db = state.db.lock().expect("db lock");
+            // Meeting A: 00:30-01:15 on the NEXT day -> belongs to `prev`.
+            // Meeting B: 04:00-04:10 on the next day -> belongs to `next`.
+            for envelope in [
+                meeting_row(&issue99_ts(next, 0, 30), "start", 0.0),
+                meeting_row(&issue99_ts(next, 1, 15), "stop", 2700.0),
+                meeting_row(&issue99_ts(next, 4, 0), "start", 0.0),
+                meeting_row(&issue99_ts(next, 4, 10), "stop", 600.0),
+            ]
+            .into_iter()
+            .chain(afk_rows(&issue99_ts(next, 1, 0), 600.0))
+            {
+                db.insert_event(&envelope, "owner-laptop").expect("insert");
+            }
+        }
+        let app = crate::build_router(state);
+
+        let prev_payload = response_json(get_playback(app.clone(), prev).await).await;
+        let meetings = prev_payload["meetings"].as_array().expect("meetings");
+        assert_eq!(meetings.len(), 1, "only the post-midnight pair");
+        assert!(meetings[0]["start"]
+            .as_str()
+            .expect("start")
+            .starts_with(&format!("{next}T00:30:00")));
+        assert!(meetings[0]["end"]
+            .as_str()
+            .expect("end")
+            .starts_with(&format!("{next}T01:15:00")));
+        let afk = prev_payload["afk"].as_array().expect("afk");
+        assert_eq!(afk.len(), 1, "the 01:00 episode rides the previous day");
+
+        let next_payload = response_json(get_playback(app, next).await).await;
+        let meetings = next_payload["meetings"].as_array().expect("meetings");
+        assert_eq!(meetings.len(), 1, "the 04:00 pair starts the next day");
+        assert!(meetings[0]["start"]
+            .as_str()
+            .expect("start")
+            .starts_with(&format!("{next}T04:00:00")));
+        assert_eq!(
+            next_payload["afk"].as_array().expect("afk").len(),
+            0,
+            "the 01:00 episode is not repeated on the next day"
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_rejects_invalid_day() {
+        let dir = ExportTempDir::new("playback-badday");
+        let state = AppState::open(&dir.0.join("activity.db"), dir.0.join("media")).expect("state");
+        let app = crate::build_router(state);
+        for day in [
+            "2026-11-6",
+            "2026-13-40",
+            "2026-02-30",
+            "not-a-day",
+            "..",
+            "2026-11-06-extra",
+        ] {
+            let response = get_playback(app.clone(), day).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{day}");
+        }
+    }
+
+    #[test]
+    fn sample_frame_indices_hold_thirty_second_density() {
+        let base = map_local(
+            parse_day(PLAYBACK_DAY)
+                .expect("day")
+                .and_hms_opt(9, 0, 0)
+                .expect("t"),
+        );
+        let times: Vec<DateTime<FixedOffset>> = (0..40)
+            .map(|n| base + ChronoDuration::seconds(5 * n as i64))
+            .collect();
+        let picked: Vec<i64> = sample_frame_indices(&times, PLAYBACK_MAX_FRAME_GAP_S)
+            .into_iter()
+            .map(|index| (times[index] - base).num_seconds())
+            .collect();
+        assert_eq!(
+            picked.first(),
+            Some(&0),
+            "the strip starts at the first capture"
+        );
+        let last = times.last().map(|t| (*t - base).num_seconds());
+        assert_eq!(
+            picked.last().copied(),
+            last,
+            "the trailing in-reach frame ends the strip"
+        );
+        for pair in picked.windows(2) {
+            assert!(pair[1] - pair[0] <= PLAYBACK_MAX_FRAME_GAP_S, "{pair:?}");
+        }
+        assert!(picked.len() < times.len(), "sampling actually thins");
+    }
+
+    #[test]
+    fn sample_frame_indices_only_widen_at_source_holes() {
+        let base = map_local(
+            parse_day(PLAYBACK_DAY)
+                .expect("day")
+                .and_hms_opt(9, 0, 0)
+                .expect("t"),
+        );
+        let mut times: Vec<DateTime<FixedOffset>> = (0..21)
+            .map(|n| base + ChronoDuration::seconds(5 * n as i64))
+            .collect();
+        times.extend((0..5).map(|n| base + ChronoDuration::seconds(400 + 5 * n as i64)));
+        let picked: Vec<i64> = sample_frame_indices(&times, PLAYBACK_MAX_FRAME_GAP_S)
+            .into_iter()
+            .map(|index| (times[index] - base).num_seconds())
+            .collect();
+        for pair in picked.windows(2) {
+            if pair[1] - pair[0] > PLAYBACK_MAX_FRAME_GAP_S {
+                assert_eq!(
+                    (*pair.first().expect("s"), *pair.last().expect("s")),
+                    (100, 400),
+                    "the hole crossing keeps the nearest file on each side: {pair:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_frame_filename_rules() {
+        let day = parse_day(PLAYBACK_DAY).expect("day");
+        let frame =
+            parse_frame_filename("091500_DISPLAY1_abcdef0123456789.jpg", day).expect("parses");
+        assert_eq!(
+            frame.url,
+            "/api/timesheet/frame/abcdef0123456789?date=2026-11-06"
+        );
+        assert!(frame.ts.to_rfc3339().starts_with("2026-11-06T09:15:00"));
+        for bad in [
+            "0915_DISPLAY1_abcdef0123456789.jpg",
+            "091500_DISPLAY1_abcdef.jpg",
+            "091500_DISPLAY1_abcdef0123456789.png",
+            "091500_DISPLAY1_nothexgreen.jpg",
+            "nounder.jpg",
+            "",
+        ] {
+            assert!(parse_frame_filename(bad, day).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn in_playback_day_rules() {
+        let day = parse_day(PLAYBACK_DAY).expect("day");
+        let next = day.succ_opt().expect("successor");
+        let prev = day.pred_opt().expect("predecessor");
+        let ts = |d: NaiveDate, h: u32, m: u32| {
+            map_local(d.and_hms_opt(h, m, 0).expect("valid time")).to_rfc3339()
+        };
+        assert!(in_playback_day(&ts(day, 4, 0), day), "04:00 opens the day");
+        assert!(in_playback_day(&ts(day, 23, 59), day));
+        assert!(
+            !in_playback_day(&ts(day, 3, 59), day),
+            "early head is the previous day's"
+        );
+        assert!(
+            in_playback_day(&ts(next, 3, 59), day),
+            "post-midnight tail rides the day"
+        );
+        assert!(
+            !in_playback_day(&ts(next, 4, 0), day),
+            "04:00 opens the next day"
+        );
+        assert!(!in_playback_day(&ts(prev, 12, 0), day));
+        assert!(!in_playback_day("garbage", day));
     }
 }
