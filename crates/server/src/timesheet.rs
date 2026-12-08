@@ -3694,8 +3694,12 @@ mod tests {
                     "Excel.exe",
                     "sheet",
                 ),
+                // Every fixture stamp is generated in the runner's local
+                // offset (issue99_ts): a fixed-offset row here would change
+                // server-local wall time - and window membership - on a
+                // UTC runner (the CI failure this replaces).
                 window_row(
-                    "2026-11-07T05:00:00+08:00",
+                    &issue99_ts("2026-11-07", 5, 0),
                     600.0,
                     "Chrome.exe",
                     "out of window",
