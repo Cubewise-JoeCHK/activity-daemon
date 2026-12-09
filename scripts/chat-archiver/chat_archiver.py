@@ -51,6 +51,15 @@ class ConfigError(RuntimeError):
     """Raised when required configuration is missing or malformed."""
 
 
+class ChatInaccessibleError(RuntimeError):
+    """The get-content trigger reported the chat as inaccessible (HTTP 502).
+
+    Treated as a permanent per-chat property (e.g. InsufficientPrivileges):
+    recorded as a "noaccess" marker and skipped on later runs, never
+    counted as a run failure.
+    """
+
+
 @dataclass(frozen=True)
 class Config:
     """Runtime configuration read from the environment (see docs/chat-archiver.md)."""
@@ -195,11 +204,13 @@ def attempt_with_retries(
     retries: int = FETCH_RETRIES,
     backoff_seconds: float = RETRY_BACKOFF_SECONDS,
     include_body_in_errors: bool = False,
+    abort_on: tuple[type[Exception], ...] = (),
 ) -> tuple[Any, str | None]:
     """Run ``call`` up to 1 + ``retries`` times with exponential backoff.
 
-    Returns (result, None) on success or (None, rendered error) after the
-    last attempt fails; each failed attempt is logged.
+    An exception matching ``abort_on`` re-raises immediately without
+    retrying. Returns (result, None) on success or (None, rendered error)
+    after the last attempt fails; each failed attempt is logged.
     """
     last_error = ""
     for attempt in range(1 + retries):
@@ -207,6 +218,8 @@ def attempt_with_retries(
             time.sleep(backoff_seconds * (2 ** (attempt - 1)))
         try:
             return call(), None
+        except abort_on:
+            raise
         except Exception as error:
             last_error = describe_request_error(error, include_body=include_body_in_errors)
             log.warning("%s attempt %d/%d failed: %s", action, attempt + 1, 1 + retries, last_error)
@@ -214,7 +227,7 @@ def attempt_with_retries(
 
 
 def fetch_chat_list(list_chats_url: str, timeout: float) -> list[dict[str, Any]]:
-    """Fetch every chat from the list-chats trigger (POST, body {}).
+    """Fetch every chat from the list-chats trigger (GET).
 
     Validates the documented {"data": {"value": [...]}} shape and drops
     entries without a usable id; raises RuntimeError after retries or on a
@@ -225,9 +238,9 @@ def fetch_chat_list(list_chats_url: str, timeout: float) -> list[dict[str, Any]]
         lambda: json.loads(
             http_request(
                 list_chats_url,
-                method="POST",
-                body=b"{}",
-                headers={"Content-Type": "application/json"},
+                method="GET",
+                body=None,
+                headers={},
                 timeout=timeout,
             )
         ),
@@ -251,20 +264,32 @@ def fetch_chat_messages(get_chat_url: str, chatid: str, day: date, timeout: floa
 
     Body {"date": "YYYY-MM-DD", "chatid": ...}; the documented response is
     {"data": [<Graph messages>]} with an empty array on a message-less day.
-    Raises RuntimeError after retries or on a shape mismatch.
+    HTTP 502 raises ChatInaccessibleError immediately (no retry); anything
+    else raises RuntimeError after retries or on a shape mismatch.
     """
     body = json.dumps({"date": day.isoformat(), "chatid": chatid}).encode("utf-8")
+
+    def fetch() -> Any:
+        try:
+            return json.loads(
+                http_request(
+                    get_chat_url,
+                    method="POST",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=timeout,
+                )
+            )
+        except urllib.error.HTTPError as error:
+            if error.code == 502:
+                error.close()
+                raise ChatInaccessibleError("get-content reported the chat inaccessible (HTTP 502 NoResponse)") from error
+            raise
+
     payload, error = attempt_with_retries(
         f"get chat {chatid} {day.isoformat()}",
-        lambda: json.loads(
-            http_request(
-                get_chat_url,
-                method="POST",
-                body=body,
-                headers={"Content-Type": "application/json"},
-                timeout=timeout,
-            )
-        ),
+        fetch,
+        abort_on=(ChatInaccessibleError,),
     )
     if error:
         raise RuntimeError(f"fetching chat {chatid} for {day.isoformat()} failed after retries: {error}")
@@ -322,7 +347,7 @@ def run_archive(config: Config) -> int:
         days[-1].isoformat() if days else "-",
         state_path,
     )
-    uploaded = empty = skipped = 0
+    uploaded = empty = noaccess = skipped = 0
     failures: list[str] = []
     for chat in chats:
         chatid = chat["id"]
@@ -337,6 +362,12 @@ def run_archive(config: Config) -> int:
                 time.sleep(config.delay_seconds)
             try:
                 messages = fetch_chat_messages(config.get_chat_url, chatid, day, config.http_timeout_seconds)
+            except ChatInaccessibleError:
+                day_state[filename] = "noaccess"
+                noaccess += 1
+                save_state(state_path, state)
+                log.info("skipped (no access): %s %s", chatid, day_key)
+                continue
             except RuntimeError as error:
                 failures.append(f"{chatid} {day_key}: {error}")
                 log.error("%s", error)
@@ -363,9 +394,10 @@ def run_archive(config: Config) -> int:
                 log.info("archived %s -> %s", filename, stored)
             save_state(state_path, state)
     log.info(
-        "run complete: uploaded=%d empty=%d skipped=%d failed=%d",
+        "run complete: uploaded=%d empty=%d noaccess=%d skipped=%d failed=%d",
         uploaded,
         empty,
+        noaccess,
         skipped,
         len(failures),
     )

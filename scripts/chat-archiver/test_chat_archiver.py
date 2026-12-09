@@ -141,6 +141,19 @@ class TestAttemptWithRetries(unittest.TestCase):
         self.assertIn("502", error)
         self.assertNotIn("sig=SECRET", error)
 
+    def test_abort_on_stops_retries_without_sleep(self):
+        calls = {"count": 0}
+
+        def broken():
+            calls["count"] += 1
+            raise ca.ChatInaccessibleError("no access")
+
+        with mock.patch.object(ca.time, "sleep") as sleeper:
+            with self.assertRaises(ca.ChatInaccessibleError):
+                ca.attempt_with_retries("probe", broken, retries=3, abort_on=(ca.ChatInaccessibleError,))
+        self.assertEqual(calls["count"], 1)
+        sleeper.assert_not_called()
+
 
 class TestConfigFromEnv(unittest.TestCase):
     def base_env(self):
@@ -223,10 +236,8 @@ class FakeEndpointsHandler(BaseHTTPRequestHandler):
         if raw:
             self.wfile.write(raw)
 
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length)
-        self._record(body)
+    def do_GET(self):
+        self._record(b"")
         if self.path == "/list":
             self._respond(200, {
                 "data": {"value": [
@@ -235,7 +246,14 @@ class FakeEndpointsHandler(BaseHTTPRequestHandler):
                     {"id": CHAT_BAD},
                 ]}
             })
-        elif self.path == "/get":
+        else:
+            self._respond(404, None)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        self._record(body)
+        if self.path == "/get":
             payload = json.loads(body)
             messages = self.message_table.get((payload.get("chatid"), payload.get("date")), [])
             if messages is None:
@@ -320,7 +338,7 @@ class TestRunArchiveEndToEnd(unittest.TestCase):
         with mock.patch.object(ca, "hongkong_today", return_value=self.today):
             FakeEndpointsHandler.requests.clear()
             first = ca.run_archive(self.config(self.day1))
-        self.assertEqual(first, 1, "one chat permanently 502s, so the run reports partial failure")
+        self.assertEqual(first, 0, "the permanently-502 chat is no-access, not a failure")
         self.assertEqual(
             sorted(self.put_paths()),
             sorted([
@@ -328,7 +346,7 @@ class TestRunArchiveEndToEnd(unittest.TestCase):
                 f"/ingest/media/chats/{self.day1}/" + ca.archive_filename(CHAT_B),
                 f"/ingest/media/chats/{self.day2}/" + ca.archive_filename(CHAT_B),
             ]),
-            "chat A day2 is an empty day, chat bad 502s on both days",
+            "chat A day2 is an empty day, chat bad is no-access on both days",
         )
         put_bodies = [r[2] for r in FakeEndpointsHandler.requests if r[0] == "PUT"]
         docs = [json.loads(body) for body in put_bodies]
@@ -346,26 +364,24 @@ class TestRunArchiveEndToEnd(unittest.TestCase):
         with mock.patch.object(ca, "hongkong_today", return_value=self.today):
             FakeEndpointsHandler.requests.clear()
             second = ca.run_archive(self.config(self.day1))
-        self.assertEqual(second, 1)
+        self.assertEqual(second, 0)
         self.assertEqual(self.put_paths(), [], "already archived chat-days must not be re-uploaded")
-        second_gets = [json.loads(r[2]) for r in self.posted_gets()]
         self.assertEqual(
-            Counter((g["chatid"], g["date"]) for g in second_gets),
-            Counter({
-                (CHAT_BAD, self.day1): 4,
-                (CHAT_BAD, self.day2): 4,
-            }),
-            "only the failed chat-days are retried, 1 initial + 3 retry attempts each",
+            self.posted_gets(),
+            [],
+            "archived, empty and no-access chat-days are all skipped on the second run",
         )
         state = json.loads((Path(self.tmp.name) / "state" / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["days"][self.day1][ca.archive_filename(CHAT_A)], "archived")
         self.assertEqual(state["days"][self.day2][ca.archive_filename(CHAT_A)], "empty")
+        self.assertEqual(state["days"][self.day1][ca.archive_filename(CHAT_BAD)], "noaccess")
+        self.assertEqual(state["days"][self.day2][ca.archive_filename(CHAT_BAD)], "noaccess")
 
     def test_single_day_window_posts_documented_shape(self):
         with mock.patch.object(ca, "hongkong_today", return_value=self.today):
             FakeEndpointsHandler.requests.clear()
             code = ca.run_archive(self.config(self.day2))
-        self.assertEqual(code, 1, "chat bad 502s on the only day")
+        self.assertEqual(code, 0, "the 502 chat is a no-access skip, not a failure")
         self.assertEqual(sorted(self.put_paths()), [f"/ingest/media/chats/{self.day2}/" + ca.archive_filename(CHAT_B)])
         gets = [json.loads(r[2]) for r in self.posted_gets()]
         self.assertEqual(
@@ -373,28 +389,25 @@ class TestRunArchiveEndToEnd(unittest.TestCase):
             Counter({
                 (CHAT_A, self.day2): 1,
                 (CHAT_B, self.day2): 1,
-                (CHAT_BAD, self.day2): 4,
+                (CHAT_BAD, self.day2): 1,
             }),
-            "healthy chats fire once, the failed chat retries 1 + 3 times",
+            "healthy chats and the inaccessible chat fire exactly once - no retries on 502",
         )
+        list_requests = [r for r in FakeEndpointsHandler.requests if r[1] == "/list"]
         self.assertEqual(
-            list(dict.fromkeys((g["chatid"], g["date"]) for g in gets)),
-            [(CHAT_A, self.day2), (CHAT_B, self.day2), (CHAT_BAD, self.day2)],
-            "requests are POST with the documented body shape, in chat order",
+            [(r[0], r[2]) for r in list_requests],
+            [("GET", b"")],
+            "the list-chats trigger is called with GET and no body",
         )
-        list_bodies = [r[2] for r in FakeEndpointsHandler.requests if r[1] == "/list"]
-        self.assertEqual(list_bodies, [b"{}"])
 
     def test_list_shape_mismatch_is_fatal(self):
         class ShapeHandler(FakeEndpointsHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length)
-                self._record(body)
+            def do_GET(self):
+                self._record(b"")
                 if self.path == "/list":
                     self._respond(200, {"unexpected": "shape"})
                 else:
-                    self._respond(200, {"data": []})
+                    self._respond(404, None)
 
         self.server = self.start_server(ShapeHandler)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"

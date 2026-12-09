@@ -6,12 +6,12 @@ chat-day as JSON into the hub media store.
 
 ## Data flow
 
-1. `POST {LIST_CHATS_URL}` (body `{}`) → `{"data": {"value": [{id, topic?,
+1. `GET {LIST_CHATS_URL}` → `{"data": {"value": [{id, topic?,
    createdDateTime, lastUpdatedDateTime}, ...]}}`
 2. For each chat × each missing day: `POST {GET_CHAT_URL}` with
    `{"date": "YYYY-MM-DD", "chatid": ...}` → `{"data": [<Graph messages>]}`.
-   An empty day is `{"data": []}` (HTTP 200); an unusable chatid surfaces as
-   HTTP 502 with no body.
+   An empty day is `{"data": []}` (HTTP 200); HTTP 502 (no body) marks the
+   chat as no-access (see State and skip semantics).
 3. Non-empty days are uploaded to the hub's existing ingest API:
    `PUT {HUB_URL}/ingest/media/chats/<YYYY-MM-DD>/<archive-filename>` -
    same filename overwrites, which is the idempotency contract.
@@ -44,21 +44,29 @@ sanitize collisions. The hub only accepts `[A-Za-z0-9._-]` filenames.
 
 - `archived` - uploaded to the hub; skipped on reruns
 - `empty` - the trigger returned no messages that day; skipped on reruns
+- `noaccess` - the trigger answered HTTP 502 (chat inaccessible, e.g.
+  InsufficientPrivileges); recorded without retries, logged once as
+  "skipped (no access)", never counted as a failure; skipped on reruns
 
-Failed chat-days get no marker, so the next run retries them. If the state
+Failed chat-days (timeouts, 429, other 5xx, network errors) get no marker,
+so the next run retries them. If the state
 file is ever lost, reruns simply re-fetch and overwrite the same filenames
 - no duplicates. A corrupt state file is kept aside as
 `state.json.bad-<timestamp>` and the run continues with fresh state.
 
 ## Failure semantics
 
-- Per chat-day: 1 initial attempt + 3 retries with exponential backoff
-  (2 s / 4 s / 8 s). `CHAT_DELAY_SECONDS` (default 0.5) paces calls between
-  chat-days to avoid 429s.
+- HTTP 502 from get-content means the chat is inaccessible (user decision
+  on issue #111): one attempt, no retry, `noaccess` state marker, log line
+  "skipped (no access)", not counted as a run failure.
+- Other per chat-day errors: 1 initial attempt + 3 retries with
+  exponential backoff (2 s / 4 s / 8 s). `CHAT_DELAY_SECONDS` (default 0.5)
+  paces calls between chat-days to avoid 429s.
 - A failing chat never blocks other chats; failures are logged per
   chat-day and reported in the run summary.
-- Exit codes: `0` clean, `1` some chat-days failed (journal lists them),
-  `2` fatal (configuration, list-shape mismatch, unreadable state).
+- Exit codes: `0` clean (no-access skips are not failures), `1` some
+  chat-days failed (journal lists them), `2` fatal (configuration,
+  list-shape mismatch, unreadable state).
 
 ## Secrets
 
