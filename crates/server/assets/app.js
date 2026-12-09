@@ -1084,7 +1084,7 @@
   const DP_CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const DP_QMARK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.6 6.1c.1-1.6 1.3-2.7 2.9-2.7 1.7 0 2.9 1.1 2.9 2.6 0 1.3-.7 1.9-1.7 2.6-.9.6-1.2 1.1-1.2 2v.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="8.5" cy="13.3" r="1.15" fill="currentColor"/></svg>';
   const DP_IDS = {
-    root: "day-player", date: "dp-date", prevDay: "dp-prev", nextDay: "dp-next",
+    root: "day-player", date: "dp-date", prevDay: "dp-prev", nextDay: "dp-next", device: "dp-device",
     statActive: "dp-stat-active", statMeet: "dp-stat-meet", statQ: "dp-stat-q",
     meta: "dp-meta", wellbar: "dp-wellbar", clock: "dp-clock", nextday: "dp-nextday", frame: "dp-frame", host: "dp-host",
     pane: "dp-pane", spinner: "dp-spinner", transport: "dp-transport",
@@ -1097,6 +1097,7 @@
 
   const dp = {
     day: null, model: null, phase: "loading", req: 0, loadError: null,
+    device: localStorage.getItem("dp-device") || null, devices: [],
     slot: 0, playing: false, speed: 1, selected: null, saving: false,
     cache: new Map(), queue: [], loadingCount: 0, shown: -1, shownImg: null, hasImage: false, hole: 0, metaKey: null,
     evidenceFor: null, evidenceCache: new Map(),
@@ -2065,7 +2066,34 @@
     else dpPane(null);
   }
 
+  // Machine switcher (#116): offer the day's devices and remember the
+  // effective one (the server picks the busiest when we don't ask).
+  function dpApplyDeviceOptions(payload) {
+    const e = dpEls();
+    const list = Array.isArray(payload.devices) ? payload.devices : [];
+    dp.devices = list.map((d) => d.device);
+    dp.device = payload.device || null;
+    if (dp.device) localStorage.setItem("dp-device", dp.device);
+    if (!e.device) return;
+    if (!list.length) {
+      e.device.hidden = true;
+      e.device.replaceChildren();
+      return;
+    }
+    e.device.hidden = false;
+    e.device.replaceChildren(
+      ...list.map((d) => {
+        const opt = document.createElement("option");
+        opt.value = d.device;
+        opt.textContent = `${d.device} · ${d.frames} frames`;
+        opt.selected = d.device === dp.device;
+        return opt;
+      }),
+    );
+  }
+
   function dpApply(payload, quiet) {
+    dpApplyDeviceOptions(payload);
     const m = buildDayModel(payload);
     dp.model = m;
     dp.day = m.day;
@@ -2112,7 +2140,8 @@
     }
     e.date.value = day;
     try {
-      const payload = await fetchJSON(`/api/timesheet/playback/${day}`);
+      const deviceQuery = dp.device ? `?device=${encodeURIComponent(dp.device)}` : "";
+      const payload = await fetchJSON(`/api/timesheet/playback/${day}${deviceQuery}`);
       if (token !== dp.req) return;
       dpApply(payload, quiet);
     } catch (err) {
@@ -2193,6 +2222,15 @@
     e.prevDay.addEventListener("click", () => { if (state.tsSelectedDay) selectTsDay(shiftIsoDate(state.tsSelectedDay, -1)); });
     e.nextDay.addEventListener("click", () => { if (state.tsSelectedDay) selectTsDay(shiftIsoDate(state.tsSelectedDay, 1)); });
     e.date.addEventListener("change", () => selectTsDay(e.date.value));
+    e.device.addEventListener("change", () => {
+      dp.device = e.device.value || null;
+      if (dp.device) localStorage.setItem("dp-device", dp.device);
+      else localStorage.removeItem("dp-device");
+      dp.cache.clear();
+      dp.selected = null;
+      dp.evidenceFor = null;
+      refreshDayPlayer();
+    });
     e.tip.addEventListener("pointerenter", () => clearTimeout(dp.hideTimer));
     e.tip.addEventListener("pointerleave", dpHideTip);
     document.addEventListener("keydown", dpOnKeydown);

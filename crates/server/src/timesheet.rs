@@ -1839,7 +1839,11 @@ const PLAYBACK_DAY_START_HOUR: u32 = 4;
 /// The client recorder's meeting bucket: `state: "start"` / `"stop"` pairs.
 const BUCKET_MEETING_AUDIO: &str = "meeting-audio";
 
-async fn api_playback(State(state): State<AppState>, AxumPath(day): AxumPath<String>) -> Response {
+async fn api_playback(
+    State(state): State<AppState>,
+    AxumPath(day): AxumPath<String>,
+    Query(query): Query<PlaybackQuery>,
+) -> Response {
     if !valid_component(&day) {
         return bad_request("day must be YYYY-MM-DD");
     }
@@ -1847,11 +1851,39 @@ async fn api_playback(State(state): State<AppState>, AxumPath(day): AxumPath<Str
         Ok(day) => day,
         Err(e) => return bad_request(e),
     };
-    let outcome = tokio::task::spawn_blocking(move || playback_payload(&state, day)).await;
+    if let Some(device) = query.device.as_deref() {
+        if !valid_component(device) {
+            return bad_request("device has invalid characters");
+        }
+    }
+    let outcome =
+        tokio::task::spawn_blocking(move || playback_payload(&state, day, query.device)).await;
     match outcome {
         Ok(Ok(payload)) => json_response(StatusCode::OK, payload),
-        Ok(Err(e)) => internal_error(e),
+        Ok(Err(PlaybackError::BadRequest(msg))) => bad_request(msg),
+        Ok(Err(PlaybackError::Storage(e))) => internal_error(e),
         Err(e) => internal_error(format!("playback task failed: {e}")),
+    }
+}
+
+/// Query parameters of the playback endpoint (#116): the optional device
+/// filter. When omitted the day's highest-volume device wins.
+#[derive(serde::Deserialize)]
+struct PlaybackQuery {
+    device: Option<String>,
+}
+
+/// Failure modes of [`playback_payload`]: the endpoint maps `BadRequest`
+/// to a 400 (e.g. an unknown device for the day), storage failures to a
+/// 500.
+enum PlaybackError {
+    BadRequest(String),
+    Storage(CoreError),
+}
+
+impl From<CoreError> for PlaybackError {
+    fn from(e: CoreError) -> Self {
+        PlaybackError::Storage(e)
     }
 }
 
@@ -1899,6 +1931,12 @@ fn in_playback_day(ts: &str, day: NaiveDate) -> bool {
 struct PlaybackFrame {
     ts: DateTime<FixedOffset>,
     url: String,
+    /// The capturing monitor from the filename (`DISPLAY1`, ...): the
+    /// dominant-display preference (#116) keeps playback on one screen.
+    monitor: String,
+    /// Index key of the file (`media/frames/YYYY/MM/DD/<name>`), matching
+    /// the `media` bucket row's `path` - the device attribution (#116).
+    path_key: String,
 }
 
 /// Parse `HHMMSS_<monitor>_<sha16>.jpg` (the watcher-screen layout) into
@@ -1918,6 +1956,14 @@ fn parse_frame_filename(filename: &str, dir_day: NaiveDate) -> Option<PlaybackFr
         url: format!(
             "/api/timesheet/frame/{sha}?date={}",
             dir_day.format("%Y-%m-%d")
+        ),
+        monitor: monitor.to_string(),
+        path_key: format!(
+            "media/frames/{}/{}/{}/{}",
+            dir_day.format("%Y"),
+            dir_day.format("%m"),
+            dir_day.format("%d"),
+            filename
         ),
     })
 }
@@ -1958,10 +2004,10 @@ fn sample_frame_indices(times: &[DateTime<FixedOffset>], max_gap_s: i64) -> Vec<
 
 /// The day's raw frame files from disk: the day's directory plus the
 /// next-day early-morning files, only files that exist (the walk itself),
-/// sorted ascending, sampled so consecutive entries stay within
-/// [`PLAYBACK_MAX_FRAME_GAP_S`]. Times are the file paths' wall clock in
+/// sorted ascending. UNSAMPLED - the caller filters by device/monitor
+/// (#116) first, then samples. Times are the file paths' wall clock in
 /// the server's local offset - hub and owner devices share the timezone.
-fn playback_frames(media_dir: &Path, day: NaiveDate) -> Vec<PlaybackFrame> {
+fn playback_frame_files(media_dir: &Path, day: NaiveDate) -> Vec<PlaybackFrame> {
     let mut found: Vec<PlaybackFrame> = Vec::new();
     for dir_day in [Some(day), day.succ_opt()].into_iter().flatten() {
         let dir = media_dir
@@ -1983,11 +2029,106 @@ fn playback_frames(media_dir: &Path, day: NaiveDate) -> Vec<PlaybackFrame> {
     }
     found.retain(|frame| in_playback_day_ts(frame.ts, day));
     found.sort_by_key(|frame| frame.ts);
-    let times: Vec<DateTime<FixedOffset>> = found.iter().map(|frame| frame.ts).collect();
+    found
+}
+
+/// Sample sorted frames so consecutive entries stay within
+/// [`PLAYBACK_MAX_FRAME_GAP_S`] (see [`sample_frame_indices`]).
+fn sample_frames(frames: Vec<PlaybackFrame>) -> Vec<PlaybackFrame> {
+    let times: Vec<DateTime<FixedOffset>> = frames.iter().map(|frame| frame.ts).collect();
     sample_frame_indices(&times, PLAYBACK_MAX_FRAME_GAP_S)
         .into_iter()
-        .filter_map(|index| found.get(index).cloned())
+        .filter_map(|index| frames.get(index).cloned())
         .collect()
+}
+
+/// Per-device frame attribution for one playback day, built from the
+/// `media` index rows (the client uploads the index only after the file
+/// is durably accepted, so every hub frame file has a row - sync
+/// contract v2, issue #40). `paths` maps the row's `path` to its device;
+/// `frames_by_device` counts frame rows per device. `None` when the day
+/// has no frame index rows at all (legacy/empty data - no attribution is
+/// possible and the player keeps the pre-#116 behaviour).
+struct FrameDeviceIndex {
+    paths: std::collections::HashMap<String, String>,
+    frames_by_device: Vec<(String, u64)>,
+}
+
+fn frame_device_attribution(
+    db: &Arc<Mutex<Db>>,
+    day: NaiveDate,
+) -> Result<Option<FrameDeviceIndex>, CoreError> {
+    let mut paths = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut rows_total = 0usize;
+    for dir_day in [Some(day), day.succ_opt()].into_iter().flatten() {
+        let (from, to) = local_day_bounds(dir_day)?;
+        let rows = {
+            let db = db
+                .lock()
+                .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
+            db.query_event_rows_in(Some(BUCKET_MEDIA), None, Some(&from), Some(&to))?
+        };
+        let prefix = format!(
+            "media/frames/{}/{}/{}/",
+            dir_day.format("%Y"),
+            dir_day.format("%m"),
+            dir_day.format("%d")
+        );
+        for row in rows {
+            rows_total += 1;
+            let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
+                continue;
+            };
+            let Some(path) = data.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if !path.starts_with(&prefix) {
+                continue;
+            }
+            counts
+                .entry(row.device.clone())
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            paths.insert(path.to_string(), row.device);
+        }
+    }
+    let _ = rows_total;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut frames_by_device: Vec<(String, u64)> = counts.into_iter().collect();
+    frames_by_device.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    Ok(Some(FrameDeviceIndex {
+        paths,
+        frames_by_device,
+    }))
+}
+
+/// The device's dominant monitor for the day: most frames wins, ties go
+/// to the lowest `DISPLAY<n>` number (otherwise lexicographic). `None`
+/// when the frame list is empty.
+fn dominant_monitor(frames: &[PlaybackFrame]) -> Option<String> {
+    let monitor_number = |monitor: &str| -> u32 {
+        monitor
+            .trim_start_matches("DISPLAY")
+            .parse::<u32>()
+            .unwrap_or(u32::MAX)
+    };
+    let mut counts: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for frame in frames {
+        counts
+            .entry(frame.monitor.as_str())
+            .and_modify(|n| *n += 1)
+            .or_insert(1);
+    }
+    counts
+        .into_iter()
+        .min_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(monitor_number(a.0).cmp(&monitor_number(b.0)))
+        })
+        .map(|(monitor, _)| monitor.to_string())
 }
 
 /// Meeting spans from `meeting-audio` start/stop pairs: each
@@ -2103,21 +2244,96 @@ fn playback_question_payload(question: &TsQuestion) -> Value {
 }
 
 /// Everything the day player needs for one day in a single read (issue
-/// #106): frames from disk, meetings/AFK/window spans and the day's
-/// questions, all over the 04:00-to-next-day-04:00 window. An empty day
-/// is a 200 with empty arrays.
-fn playback_payload(state: &AppState, day: NaiveDate) -> Result<Value, CoreError> {
+/// #106, machine-aware since #116): frames from disk, meetings/AFK/window
+/// spans and the day's questions, all over the 04:00-to-next-day-04:00
+/// window, all filtered to one device. `device: None` picks the day's
+/// highest-volume device from the media index; a day without any index
+/// rows (legacy/empty) keeps the pre-#116 all-devices behaviour with
+/// `"device": null`. An empty day is a 200 with empty arrays.
+fn playback_payload(
+    state: &AppState,
+    day: NaiveDate,
+    device: Option<String>,
+) -> Result<Value, PlaybackError> {
     let day_str = day.format("%Y-%m-%d").to_string();
     let (from, to) = playback_day_bounds(day)?;
+    let attribution = frame_device_attribution(&state.db, day)?;
+    let all_files = playback_frame_files(state.media_dir(), day);
+    let (chosen, monitor, devices) = match &attribution {
+        None => (None, None, Vec::new()),
+        Some(index) => {
+            let chosen = match &device {
+                Some(requested) => {
+                    if !index.frames_by_device.iter().any(|(d, _)| d == requested) {
+                        return Err(PlaybackError::BadRequest(format!(
+                            "unknown device for {day_str}: {requested}"
+                        )));
+                    }
+                    requested.clone()
+                }
+                None => index
+                    .frames_by_device
+                    .first()
+                    .map(|(d, _)| d.clone())
+                    .expect("non-empty attribution"),
+            };
+            // Dominant monitor of the chosen device (most frames; ties to
+            // the lowest DISPLAY number): playback stays on one screen.
+            let device_frames: Vec<PlaybackFrame> = all_files
+                .iter()
+                .filter(|frame| {
+                    index.paths.get(&frame.path_key).map(String::as_str) == Some(chosen.as_str())
+                })
+                .cloned()
+                .collect();
+            let monitor = dominant_monitor(&device_frames);
+            let devices = index
+                .frames_by_device
+                .iter()
+                .map(|(d, frames)| json!({ "device": d, "frames": frames }))
+                .collect::<Vec<_>>();
+            (Some(chosen), monitor, devices)
+        }
+    };
+    let monitor_filter = monitor.clone();
+    let chosen_for_frames = chosen.clone();
+    let attribution_for_frames = attribution.as_ref().map(|index| &index.paths);
+    let frames = {
+        let filtered: Vec<PlaybackFrame> = all_files
+            .into_iter()
+            .filter(|frame| {
+                // No attribution possible: keep everything (pre-#116).
+                let Some(index) = attribution_for_frames else {
+                    return true;
+                };
+                // Attribution exists: keep only the chosen device's frames
+                // (unindexed files stay out - they cannot be attributed).
+                if index.get(&frame.path_key).map(String::as_str) != chosen_for_frames.as_deref() {
+                    return false;
+                }
+                match &monitor_filter {
+                    Some(m) => frame.monitor == *m,
+                    None => true,
+                }
+            })
+            .collect();
+        sample_frames(filtered)
+    };
+    let device_ref = chosen.as_deref();
     let (meeting_rows, afk_rows, window_rows) = {
         let db = state
             .db
             .lock()
             .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
-        let meetings =
-            db.query_event_rows_in(Some(BUCKET_MEETING_AUDIO), None, Some(&from), Some(&to))?;
-        let afk = db.query_event_rows_in(Some(BUCKET_AFK), None, Some(&from), Some(&to))?;
-        let windows = db.query_event_rows_in(Some(BUCKET_WINDOW), None, Some(&from), Some(&to))?;
+        let meetings = db.query_event_rows_in(
+            Some(BUCKET_MEETING_AUDIO),
+            device_ref,
+            Some(&from),
+            Some(&to),
+        )?;
+        let afk = db.query_event_rows_in(Some(BUCKET_AFK), device_ref, Some(&from), Some(&to))?;
+        let windows =
+            db.query_event_rows_in(Some(BUCKET_WINDOW), device_ref, Some(&from), Some(&to))?;
         (meetings, afk, windows)
     };
     let questions = {
@@ -2127,20 +2343,41 @@ fn playback_payload(state: &AppState, day: NaiveDate) -> Result<Value, CoreError
             .map_err(|_| CoreError::Config("question store lock poisoned".to_string()))?;
         store.list_questions_on_day(StatusFilter::All, &day_str)?
     };
-    let frames = playback_frames(state.media_dir(), day);
+    // Questions carry no device column: attribute through the first
+    // evidence frame's index row. Questions with unresolvable evidence
+    // stay (the daily compiler scopes them to the day, not a device).
+    let questions: Vec<Value> = match (&attribution, &chosen) {
+        (Some(index), Some(chosen)) => questions
+            .iter()
+            .filter(|question| {
+                question
+                    .evidence
+                    .first()
+                    .map(|frame| {
+                        index
+                            .paths
+                            .get(frame.frame_path.as_str())
+                            .map(String::as_str)
+                    })
+                    .unwrap_or(None)
+                    .is_none_or(|device| device == chosen)
+            })
+            .map(playback_question_payload)
+            .collect(),
+        _ => questions.iter().map(playback_question_payload).collect(),
+    };
     Ok(json!({
         "day": day_str,
+        "device": chosen,
+        "devices": devices,
         "frames": frames
             .iter()
             .map(|frame| json!({ "ts": frame.ts.to_rfc3339(), "url": frame.url }))
             .collect::<Vec<_>>(),
         "meetings": meeting_spans(&meeting_rows, day),
-        "afk": afk_spans(&afk_rows, day)?,
-        "windows": window_app_spans(&window_rows, day)?,
-        "questions": questions
-            .iter()
-            .map(playback_question_payload)
-            .collect::<Vec<_>>(),
+        "afk": afk_spans(&afk_rows, day).map_err(PlaybackError::from)?,
+        "windows": window_app_spans(&window_rows, day).map_err(PlaybackError::from)?,
+        "questions": questions,
     }))
 }
 
@@ -3584,14 +3821,70 @@ mod tests {
     }
 
     async fn get_playback(app: Router, day: &str) -> axum::http::Response<Body> {
+        get_playback_query(app, day, "").await
+    }
+
+    /// Same request with an optional query string (e.g. `?device=beta`).
+    async fn get_playback_query(app: Router, day: &str, query: &str) -> axum::http::Response<Body> {
+        let suffix = if query.is_empty() {
+            String::new()
+        } else {
+            format!("?{query}")
+        };
         app.oneshot(
             axum::http::Request::builder()
-                .uri(format!("/api/timesheet/playback/{day}"))
+                .uri(format!("/api/timesheet/playback/{day}{suffix}"))
                 .body(Body::empty())
                 .expect("request"),
         )
         .await
         .expect("response")
+    }
+
+    /// Index row for a raw frame file fixture, attributed to `device`
+    /// (#116): the attribution query matches by path, so the row ts only
+    /// has to fall inside the file's own directory day.
+    fn insert_frame_index(
+        state: &AppState,
+        device: &str,
+        dir_day: &str,
+        hhmmss: &str,
+        monitor: &str,
+        sha: &str,
+    ) {
+        let hour = hhmmss[0..2].parse::<u32>().expect("hour");
+        let minute = hhmmss[2..4].parse::<u32>().expect("minute");
+        let rel_path = format!(
+            "media/frames/{}/{}_{}_{}.jpg",
+            dir_day.replace('-', "/"),
+            hhmmss,
+            monitor,
+            sha
+        );
+        let db = state.db.lock().expect("db lock");
+        db.insert_event(
+            &media_frame_row(&issue99_ts(dir_day, hour, minute), &rel_path, sha),
+            device,
+        )
+        .expect("insert media row");
+    }
+
+    /// Raw frame file fixture with an explicit monitor (`DISPLAY1` unless
+    /// a multi-monitor test says otherwise).
+    fn write_monitor_frame_file(
+        media_dir: &Path,
+        day: &str,
+        hhmmss: &str,
+        monitor: &str,
+        sha: &str,
+    ) {
+        let dir = frame_fixture_dir(media_dir, day);
+        std::fs::create_dir_all(&dir).expect("frame dir");
+        std::fs::write(
+            dir.join(format!("{hhmmss}_{monitor}_{sha}.jpg")),
+            b"jpeg bytes",
+        )
+        .expect("frame file");
     }
 
     #[tokio::test]
@@ -3657,6 +3950,36 @@ mod tests {
             b"junk",
         )
         .expect("junk file");
+
+        // Frame index rows for every fixture file (#116): the hub only
+        // keeps frames its index references, so attribution covers them
+        // all; device "owner-laptop", monitor DISPLAY1 throughout.
+        for (n, stamp) in run.iter().enumerate() {
+            insert_frame_index(
+                &state,
+                "owner-laptop",
+                PLAYBACK_DAY,
+                stamp,
+                "DISPLAY1",
+                &format!("{n:016x}"),
+            );
+        }
+        insert_frame_index(
+            &state,
+            "owner-laptop",
+            PLAYBACK_DAY,
+            "235950",
+            "DISPLAY1",
+            &format!("{:016x}", 999),
+        );
+        insert_frame_index(
+            &state,
+            "owner-laptop",
+            "2026-11-07",
+            "020000",
+            "DISPLAY1",
+            &format!("{:016x}", 1000),
+        );
 
         // Meeting 10:00-10:30, AFK episode 11:00 (+10 min), window sessions:
         // touching Code.exe hours merge into one span; Excel stands alone.
@@ -3866,6 +4189,153 @@ mod tests {
             0,
             "the 01:00 episode is not repeated on the next day"
         );
+    }
+
+    #[tokio::test]
+    async fn playback_two_devices_are_separated_and_default_picks_the_busiest() {
+        let dir = ExportTempDir::new("playback-two-devices");
+        let media_dir = dir.0.join("media");
+        let state = AppState::open(&dir.0.join("activity.db"), media_dir.clone()).expect("state");
+
+        // alpha: DISPLAY1, three frames; beta: DISPLAY2, two frames.
+        for (stamp, sha) in [
+            ("100000", "aaaa000000000001"),
+            ("102000", "aaaa000000000002"),
+            ("104000", "aaaa000000000003"),
+        ] {
+            write_monitor_frame_file(&media_dir, PLAYBACK_DAY, stamp, "DISPLAY1", sha);
+            insert_frame_index(&state, "alpha", PLAYBACK_DAY, stamp, "DISPLAY1", sha);
+        }
+        for (stamp, sha) in [
+            ("101000", "bbbb000000000001"),
+            ("103000", "bbbb000000000002"),
+        ] {
+            write_monitor_frame_file(&media_dir, PLAYBACK_DAY, stamp, "DISPLAY2", sha);
+            insert_frame_index(&state, "beta", PLAYBACK_DAY, stamp, "DISPLAY2", sha);
+        }
+        {
+            let db = state.db.lock().expect("db lock");
+            db.insert_event(
+                &window_row(
+                    &issue99_ts(PLAYBACK_DAY, 10, 0),
+                    600.0,
+                    "Code.exe",
+                    "editor",
+                ),
+                "alpha",
+            )
+            .expect("insert");
+            db.insert_event(
+                &window_row(
+                    &issue99_ts(PLAYBACK_DAY, 10, 10),
+                    600.0,
+                    "Excel.exe",
+                    "sheet",
+                ),
+                "beta",
+            )
+            .expect("insert");
+        }
+
+        let app = crate::build_router(state);
+
+        // Default: the busiest day device wins (alpha, 3 frames), and
+        // every array is alpha-only.
+        let payload = response_json(get_playback(app.clone(), PLAYBACK_DAY).await).await;
+        assert_eq!(payload["device"], "alpha");
+        let frames = payload["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), 3, "alpha frames only: {frames:?}");
+        assert_eq!(payload["windows"].as_array().expect("windows").len(), 1);
+        assert_eq!(payload["windows"][0]["app"], "Code.exe");
+        let devices = payload["devices"].as_array().expect("devices");
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0]["device"], "alpha");
+        assert_eq!(devices[0]["frames"], 3);
+        assert_eq!(devices[1]["device"], "beta");
+        assert_eq!(devices[1]["frames"], 2);
+
+        // Explicit beta: the other machine's view, DISPLAY2 urls.
+        let payload =
+            response_json(get_playback_query(app, PLAYBACK_DAY, "device=beta").await).await;
+        assert_eq!(payload["device"], "beta");
+        let frames = payload["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), 2, "beta frames only: {frames:?}");
+        assert!(frames[0]["url"]
+            .as_str()
+            .expect("url")
+            .contains("bbbb000000000001"));
+        assert_eq!(payload["windows"][0]["app"], "Excel.exe");
+    }
+
+    #[tokio::test]
+    async fn playback_dominant_monitor_keeps_playback_on_one_screen() {
+        let dir = ExportTempDir::new("playback-dominant-monitor");
+        let media_dir = dir.0.join("media");
+        let state = AppState::open(&dir.0.join("activity.db"), media_dir.clone()).expect("state");
+
+        // One machine, two monitors: DISPLAY7 carries three frames,
+        // DISPLAY8 a single one - the strip must stay on DISPLAY7.
+        for (stamp, sha) in [
+            ("100000", "dddd000000000001"),
+            ("102000", "dddd000000000002"),
+            ("104000", "dddd000000000003"),
+        ] {
+            write_monitor_frame_file(&media_dir, PLAYBACK_DAY, stamp, "DISPLAY7", sha);
+            insert_frame_index(&state, "gamma", PLAYBACK_DAY, stamp, "DISPLAY7", sha);
+        }
+        write_monitor_frame_file(
+            &media_dir,
+            PLAYBACK_DAY,
+            "103000",
+            "DISPLAY8",
+            "dddd000000000004",
+        );
+        insert_frame_index(
+            &state,
+            "gamma",
+            PLAYBACK_DAY,
+            "103000",
+            "DISPLAY8",
+            "dddd000000000004",
+        );
+
+        let app = crate::build_router(state);
+        let payload = response_json(get_playback(app, PLAYBACK_DAY).await).await;
+        assert_eq!(payload["device"], "gamma");
+        let frames = payload["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), 3, "DISPLAY8 frame dropped: {frames:?}");
+        for frame in frames {
+            assert!(!frame["url"]
+                .as_str()
+                .expect("url")
+                .contains("dddd000000000004"));
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_unknown_device_is_400() {
+        let dir = ExportTempDir::new("playback-unknown-device");
+        let media_dir = dir.0.join("media");
+        let state = AppState::open(&dir.0.join("activity.db"), media_dir.clone()).expect("state");
+        write_monitor_frame_file(
+            &media_dir,
+            PLAYBACK_DAY,
+            "100000",
+            "DISPLAY1",
+            "eeee000000000001",
+        );
+        insert_frame_index(
+            &state,
+            "alpha",
+            PLAYBACK_DAY,
+            "100000",
+            "DISPLAY1",
+            "eeee000000000001",
+        );
+
+        let app = crate::build_router(state);
+        let response = get_playback_query(app, PLAYBACK_DAY, "device=ghost").await;
+        assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]
