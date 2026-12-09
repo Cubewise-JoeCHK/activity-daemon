@@ -1,10 +1,13 @@
-//! Event payload construction for the two buckets this plugin writes
-//! (issue #6 / ADR #16):
+//! Event payload construction for the buckets this plugin writes
+//! (issue #6 / #76 / ADR #16):
 //!
-//! - `media` index rows: `{kind:"audio", path, bytes, sha16, producer}` -
-//!   one per finished audio file. ADR rev 5: file first, index row after.
-//! - `meeting-audio` plain events: `{state:"start"|"stop", trigger, ...}` -
-//!   the v0.2 timesheet consumes these spans.
+//! - `media` index rows: `{kind:"audio"|"video", path, bytes, sha16,
+//!   producer}` - one per finished recording file. ADR rev 5: file first,
+//!   index row after.
+//! - `meeting-video` plain events (video sessions, #76) / `meeting-audio`
+//!   plain events (WAV-fallback sessions): `{state:"start"|"stop",
+//!   trigger, ...}` - the timesheet consumes these spans. A session's
+//!   start and stop always land in the same bucket.
 //!
 //! `path` in `media` rows is relative to the data dir with forward slashes,
 //! matching the ADR layout `media/<kind>/<YYYY>/<MM>/<DD>/...`.
@@ -13,11 +16,16 @@
 use activity_core::{EventEnvelope, BUCKET_MEDIA};
 use sha2::{Digest, Sha256};
 
+use crate::recording::RecordMode;
+
 /// Producer tag on every media index row from this plugin.
 pub const PRODUCER: &str = "watcher-audio";
 
 /// Well-known bucket for meeting audio spans.
 pub const BUCKET_MEETING_AUDIO: &str = "meeting-audio";
+
+/// Bucket for meeting spans recorded as video (#76).
+pub const BUCKET_MEETING_VIDEO: &str = "meeting-video";
 
 /// First 16 hex chars of SHA-256 over `bytes` (the `sha16` contract).
 pub fn sha16_bytes(bytes: &[u8]) -> String {
@@ -44,8 +52,10 @@ pub fn sha16_file(path: &std::path::Path) -> std::io::Result<String> {
     Ok(hex[..16].to_string())
 }
 
-/// Build a `media` bucket index row for one finished audio file.
+/// Build a `media` bucket index row for one finished recording file.
+/// `kind` is `audio` (WAV) or `video` (MP4, #76).
 pub fn media_event(
+    kind: &str,
     started_rfc3339: &str,
     duration_s: f64,
     rel_path: &str,
@@ -57,7 +67,7 @@ pub fn media_event(
         timestamp: started_rfc3339.to_string(),
         duration_s,
         data: serde_json::json!({
-            "kind": "audio",
+            "kind": kind,
             "path": rel_path,
             "bytes": bytes,
             "sha16": sha16,
@@ -66,9 +76,12 @@ pub fn media_event(
     }
 }
 
-/// Build a `meeting-audio` bucket event for a recording start or stop.
+/// Build a start/stop event for a recording session in its mode's bucket:
+/// `meeting-video` for video sessions, `meeting-audio` for WAV fallback
+/// (#76).
 #[allow(clippy::too_many_arguments)]
 pub fn meeting_event(
+    mode: RecordMode,
     timestamp_rfc3339: &str,
     state: &str,
     trigger_label: &str,
@@ -78,7 +91,7 @@ pub fn meeting_event(
     duration_s: f64,
 ) -> EventEnvelope {
     EventEnvelope {
-        bucket: BUCKET_MEETING_AUDIO.to_string(),
+        bucket: mode.event_bucket().to_string(),
         timestamp: timestamp_rfc3339.to_string(),
         duration_s,
         data: serde_json::json!({
@@ -94,6 +107,7 @@ pub fn meeting_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recording::StreamKind;
 
     #[test]
     fn sha16_matches_sha256_prefix() {
@@ -116,6 +130,7 @@ mod tests {
     #[test]
     fn media_event_payload_matches_adr() {
         let env = media_event(
+            "audio",
             "2026-11-04T09:14:32+08:00",
             123.5,
             "media/audio/x.wav",
@@ -130,11 +145,37 @@ mod tests {
         assert_eq!(env.data["bytes"], 48000);
         assert_eq!(env.data["sha16"], "deadbeefdeadbeef");
         assert_eq!(env.data["producer"], "watcher-audio");
+
+        let video = media_event(
+            "video",
+            "2026-12-05T09:14:32+08:00",
+            60.0,
+            "media/video/2026/12/05/meet.mp4",
+            1_000_000,
+            "deadbeefdeadbeef",
+        );
+        assert_eq!(video.data["kind"], "video");
+        assert_eq!(video.data["path"], "media/video/2026/12/05/meet.mp4");
+    }
+
+    #[test]
+    fn media_kind_matches_stream() {
+        assert_eq!(StreamKind::Mic.media_kind(), "audio");
+        assert_eq!(StreamKind::Loopback.media_kind(), "audio");
+        assert_eq!(StreamKind::Video.media_kind(), "video");
+        assert_eq!(StreamKind::Video.label(), "video");
+    }
+
+    #[test]
+    fn record_mode_maps_to_buckets() {
+        assert_eq!(RecordMode::Video.event_bucket(), "meeting-video");
+        assert_eq!(RecordMode::AudioFallback.event_bucket(), "meeting-audio");
     }
 
     #[test]
     fn meeting_event_start_and_stop_payloads() {
         let start = meeting_event(
+            RecordMode::Video,
             "2026-11-04T09:14:32+08:00",
             "start",
             "auto_ms-teams",
@@ -143,13 +184,17 @@ mod tests {
             Some("audio-session"),
             0.0,
         );
-        assert_eq!(start.bucket, "meeting-audio");
+        assert_eq!(
+            start.bucket, "meeting-video",
+            "video sessions use #76 bucket"
+        );
         assert_eq!(start.data["state"], "start");
         assert_eq!(start.data["trigger"], "auto_ms-teams");
         assert_eq!(start.data["process"], "ms-teams.exe");
         assert_eq!(start.data["detect_mode"], "audio-session");
 
         let stop = meeting_event(
+            RecordMode::Video,
             "2026-11-04T10:00:00+08:00",
             "stop",
             "manual",
@@ -158,10 +203,29 @@ mod tests {
             None,
             2728.0,
         );
+        assert_eq!(
+            stop.bucket, "meeting-video",
+            "stop pairs with the start bucket"
+        );
         assert_eq!(stop.data["state"], "stop");
         assert_eq!(stop.data["trigger"], "manual");
         assert_eq!(stop.data["process"], serde_json::Value::Null);
         assert_eq!(stop.data["detect_mode"], serde_json::Value::Null);
         assert!((stop.duration_s - 2728.0).abs() < 1e-9);
+
+        let wav_start = meeting_event(
+            RecordMode::AudioFallback,
+            "2026-11-04T09:14:32+08:00",
+            "start",
+            "manual",
+            "hotkey",
+            None,
+            None,
+            0.0,
+        );
+        assert_eq!(
+            wav_start.bucket, "meeting-audio",
+            "WAV-fallback sessions keep the audio bucket"
+        );
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! Every field has a sensible default (see `Default` impls, matching the ADR
 //! decisions): screen frames keep a rolling budget of 90 days / 20 GB on the
-//! device, meeting audio 60 days / 10 GB. Partial config files are valid:
-//! missing fields fall back to defaults.
+//! device, meeting audio and meeting video 60 days / 10 GB each. Partial
+//! config files are valid: missing fields fall back to defaults.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,8 @@ pub struct Config {
     pub screen: ScreenConfig,
     /// Meeting audio watcher settings (#6).
     pub audio: AudioConfig,
+    /// Meeting video recording settings (#75/#76; config surface in #77).
+    pub video: VideoConfig,
     /// Sync / identity settings for the central hub (#18, #17).
     pub sync: SyncConfig,
     /// Run-mode behavior (#30): console window visibility. Additive with
@@ -87,6 +89,19 @@ pub struct AudioConfig {
     /// Rolling retention: oldest-first deletion beyond this age (days).
     pub max_age_days: u64,
     /// Rolling retention: total audio budget on the device (MB).
+    pub max_total_mb: u64,
+}
+
+/// Meeting video recording (#75/#76; config surface in #77). The encoder
+/// reads `fps`; retention over `media/video/` reads the budget fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    /// Target frame rate of the encoded meeting MP4 (frames per second).
+    pub fps: u32,
+    /// Rolling retention: oldest-first deletion beyond this age (days).
+    pub max_age_days: u64,
+    /// Rolling retention: total video budget on the device (MB).
     pub max_total_mb: u64,
 }
 
@@ -148,6 +163,7 @@ impl Default for Config {
             afk_threshold_min: 5,
             screen: ScreenConfig::default(),
             audio: AudioConfig::default(),
+            video: VideoConfig::default(),
             sync: SyncConfig::default(),
             run: RunConfig::default(),
         }
@@ -179,6 +195,19 @@ impl Default for AudioConfig {
                 "webex.exe".to_string(),
             ],
             grace_stop_s: 10,
+            max_age_days: 60,
+            max_total_mb: 10 * 1024,
+        }
+    }
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        // ADR rev 17 (#77): audio-parity budget for meeting video; the owner
+        // cap note lives in the issue (hub-unreachable exception documented,
+        // hard cap parked).
+        VideoConfig {
+            fps: 5,
             max_age_days: 60,
             max_total_mb: 10 * 1024,
         }
@@ -243,6 +272,9 @@ mod tests {
         assert_eq!(cfg.audio.grace_stop_s, 10);
         assert_eq!(cfg.audio.max_age_days, 60);
         assert_eq!(cfg.audio.max_total_mb, 10 * 1024);
+        assert_eq!(cfg.video.fps, 5);
+        assert_eq!(cfg.video.max_age_days, 60);
+        assert_eq!(cfg.video.max_total_mb, 10 * 1024);
     }
 
     #[test]
@@ -265,6 +297,29 @@ mod tests {
         let text = toml::to_string(&Config::default()).expect("serialize");
         let parsed = Config::from_toml_str(&text).expect("parse");
         assert_eq!(parsed, Config::default());
+    }
+
+    #[test]
+    fn video_defaults_and_overrides() {
+        // #77: audio-parity retention budget, 5 fps encode target; config
+        // files written before the [video] section keep parsing (serde
+        // defaults).
+        let cfg = Config::default();
+        assert_eq!(cfg.video.fps, 5);
+        assert_eq!(cfg.video.max_age_days, 60);
+        assert_eq!(cfg.video.max_total_mb, 10 * 1024);
+
+        let cfg =
+            Config::from_toml_str("[video]\nfps = 10\nmax_age_days = 30\nmax_total_mb = 2048\n")
+                .expect("parse video config");
+        assert_eq!(cfg.video.fps, 10);
+        assert_eq!(cfg.video.max_age_days, 30);
+        assert_eq!(cfg.video.max_total_mb, 2048);
+
+        let cfg = Config::from_toml_str("[video]\nmax_total_mb = 4096\n").expect("partial video");
+        assert_eq!(cfg.video.max_total_mb, 4096);
+        assert_eq!(cfg.video.fps, 5);
+        assert_eq!(cfg.video.max_age_days, 60);
     }
 
     #[test]

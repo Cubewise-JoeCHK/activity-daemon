@@ -14,14 +14,69 @@
 //! the mode in use is returned with every hit and logged by the caller so
 //! the active mode is always visible.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use wasapi::{DeviceEnumerator, Direction, SessionState};
 
-use crate::detect::{process_matches, ConferenceHit, ConferenceWatcher, DetectionMode};
+use crate::detect::{
+    process_matches, ConferenceHit, ConferenceWatcher, DetectionMode, SilenceOutcome, SilenceWatch,
+    SILENCE_FIRST_WARN_S, SILENCE_REPEAT_WARN_S,
+};
 use crate::logging::Log;
 
 /// Guard so one poll cannot take forever on exotic session lists.
 const MAX_SESSIONS_PER_DEVICE: i32 = 512;
 const MAX_DEVICES_PER_POLL: usize = 32;
+
+/// What one healthy audio-session poll observed (issue #74 observability:
+/// a no-hit poll must be able to say why it found nothing).
+struct SessionScan {
+    hit: Option<ConferenceHit>,
+    /// Image names of all active sessions seen, sorted and deduped.
+    active_sessions: Vec<String>,
+    /// Render devices inspected this poll.
+    devices_checked: usize,
+    /// Of those, devices whose session manager/enumerator failed (their
+    /// sessions were invisible to this poll).
+    devices_failed: usize,
+}
+
+impl SessionScan {
+    /// Why this scan found no conference (WARN evidence text).
+    fn no_hit_evidence(&self) -> String {
+        if self.devices_checked > 0 && self.devices_failed >= self.devices_checked {
+            return format!(
+                "session enumeration failed on all {} render device(s)",
+                self.devices_failed
+            );
+        }
+        let skipped = if self.devices_failed > 0 {
+            format!(
+                ", {} device(s) unreadable (enumeration failed)",
+                self.devices_failed
+            )
+        } else {
+            String::new()
+        };
+        if self.active_sessions.is_empty() {
+            return format!(
+                "no active audio sessions on {} render device(s){skipped}",
+                self.devices_checked
+            );
+        }
+        format!(
+            "active audio sessions (none match audio.process_list): {}{skipped}",
+            self.active_sessions.join(", ")
+        )
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 /// Conferencing detector for Windows.
 pub struct ConferencingDetector {
@@ -29,6 +84,10 @@ pub struct ConferencingDetector {
     wanted: Vec<String>,
     /// Tracks mode transitions so changes are logged once.
     last_mode: Option<DetectionMode>,
+    /// Rate-limited "nothing found" warnings (issue #74).
+    silence: SilenceWatch,
+    /// Last mismatch set logged, so the same set is not repeated.
+    last_mismatch: Option<Vec<String>>,
     log: Log,
 }
 
@@ -43,6 +102,8 @@ impl ConferencingDetector {
         ConferencingDetector {
             wanted,
             last_mode: None,
+            silence: SilenceWatch::new(SILENCE_FIRST_WARN_S, SILENCE_REPEAT_WARN_S),
+            last_mismatch: None,
             log,
         }
     }
@@ -51,24 +112,52 @@ impl ConferencingDetector {
         process_matches(&self.wanted, image_name)
     }
 
+    /// Log the active-session image names when none matches and the set
+    /// changed since the last log (issue #74: the real session owner must
+    /// become visible so the owner can decide on the match list).
+    fn log_mismatch(&mut self, active_sessions: &[String]) {
+        if active_sessions.is_empty() {
+            return;
+        }
+        if self.last_mismatch.as_deref() != Some(active_sessions) {
+            self.log.info(&format!(
+                "no configured process holds an active audio session; \
+                 active sessions now: {}",
+                active_sessions.join(", ")
+            ));
+        }
+        self.last_mismatch = Some(active_sessions.to_vec());
+    }
+
     /// Preferred: active audio sessions on the render devices.
-    fn poll_audio_sessions(&mut self) -> anyhow::Result<Option<ConferenceHit>> {
+    fn poll_audio_sessions(&mut self) -> anyhow::Result<SessionScan> {
         let enumerator = DeviceEnumerator::new()?;
         let collection = enumerator.get_device_collection(&Direction::Render)?;
-        let mut checked = 0;
+        let mut scan = SessionScan {
+            hit: None,
+            active_sessions: Vec::new(),
+            devices_checked: 0,
+            devices_failed: 0,
+        };
         for device in &collection {
-            if checked >= MAX_DEVICES_PER_POLL {
+            if scan.devices_checked >= MAX_DEVICES_PER_POLL {
                 break;
             }
-            let Ok(device) = device else { continue };
-            checked += 1;
+            let Ok(device) = device else {
+                scan.devices_failed += 1;
+                continue;
+            };
+            scan.devices_checked += 1;
             let Ok(manager) = device.get_iaudiosessionmanager() else {
+                scan.devices_failed += 1;
                 continue;
             };
             let Ok(sessions) = manager.get_audiosessionenumerator() else {
+                scan.devices_failed += 1;
                 continue;
             };
             let Ok(count) = sessions.get_count() else {
+                scan.devices_failed += 1;
                 continue;
             };
             for i in 0..count.min(MAX_SESSIONS_PER_DEVICE) {
@@ -84,17 +173,22 @@ impl ConferencingDetector {
                 let Ok(pid) = control.get_process_id() else {
                     continue;
                 };
-                if let Some(name) = process_image_name(pid) {
-                    if self.matches(&name) {
-                        return Ok(Some(ConferenceHit {
-                            process: name,
-                            mode: DetectionMode::AudioSession,
-                        }));
-                    }
+                let Some(name) = process_image_name(pid) else {
+                    continue;
+                };
+                if self.matches(&name) {
+                    scan.hit = Some(ConferenceHit {
+                        process: name,
+                        mode: DetectionMode::AudioSession,
+                    });
+                    return Ok(scan);
                 }
+                scan.active_sessions.push(name);
             }
         }
-        Ok(None)
+        scan.active_sessions.sort();
+        scan.active_sessions.dedup();
+        Ok(scan)
     }
 
     /// Fallback: configured process is running (regardless of audio).
@@ -113,8 +207,9 @@ impl ConferencingDetector {
 
 impl ConferenceWatcher for ConferencingDetector {
     fn poll(&mut self) -> Option<ConferenceHit> {
-        let hit = match self.poll_audio_sessions() {
-            Ok(hit) => hit,
+        let now_unix = unix_now();
+        let scan = match self.poll_audio_sessions() {
+            Ok(scan) => scan,
             Err(e) => {
                 // Preferred mode unavailable for this poll: fall back and
                 // make the degraded mode visible in the log.
@@ -127,12 +222,30 @@ impl ConferenceWatcher for ConferencingDetector {
                     ));
                 }
                 self.last_mode = mode;
+                if let SilenceOutcome::WarnDue { silent_for_s } = self.silence.note_miss(now_unix) {
+                    self.log.warn(&format!(
+                        "no conference detected for {silent_for_s}s: audio-session \
+                         enumeration unavailable (last error: {e:#}); process-running \
+                         fallback in use, no configured process running"
+                    ));
+                }
                 return fallback;
             }
         };
         // Session enumeration worked this poll; remember healthy mode.
         self.last_mode = Some(DetectionMode::AudioSession);
-        hit
+        if let Some(hit) = scan.hit {
+            self.silence.note_hit();
+            return Some(hit);
+        }
+        self.log_mismatch(&scan.active_sessions);
+        if let SilenceOutcome::WarnDue { silent_for_s } = self.silence.note_miss(now_unix) {
+            self.log.warn(&format!(
+                "no conference detected for {silent_for_s}s: {}",
+                scan.no_hit_evidence()
+            ));
+        }
+        None
     }
 }
 
@@ -282,5 +395,80 @@ mod tests {
         // Smoke test: the snapshot must list at least our own process.
         let names = running_process_names().expect("toolhelp snapshot");
         assert!(!names.is_empty());
+    }
+
+    #[test]
+    fn no_hit_evidence_names_the_reason() {
+        let all_failed = SessionScan {
+            hit: None,
+            active_sessions: vec![],
+            devices_checked: 3,
+            devices_failed: 3,
+        };
+        assert_eq!(
+            all_failed.no_hit_evidence(),
+            "session enumeration failed on all 3 render device(s)"
+        );
+        let empty = SessionScan {
+            hit: None,
+            active_sessions: vec![],
+            devices_checked: 2,
+            devices_failed: 0,
+        };
+        assert_eq!(
+            empty.no_hit_evidence(),
+            "no active audio sessions on 2 render device(s)"
+        );
+        let mismatch = SessionScan {
+            hit: None,
+            active_sessions: vec!["chrome.exe".to_string(), "spotify.exe".to_string()],
+            devices_checked: 1,
+            devices_failed: 0,
+        };
+        assert_eq!(
+            mismatch.no_hit_evidence(),
+            "active audio sessions (none match audio.process_list): chrome.exe, spotify.exe"
+        );
+        let partial = SessionScan {
+            hit: None,
+            active_sessions: vec!["chrome.exe".to_string()],
+            devices_checked: 2,
+            devices_failed: 1,
+        };
+        assert_eq!(
+            partial.no_hit_evidence(),
+            "active audio sessions (none match audio.process_list): chrome.exe, \
+             1 device(s) unreadable (enumeration failed)",
+            "a partially-blind scan must say so"
+        );
+    }
+
+    #[test]
+    fn mismatch_logs_once_per_set_change() {
+        let dir = std::env::temp_dir().join(format!("watcher-audio-mm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = Log::open(&dir.join("audio.log"));
+        let mut d = ConferencingDetector::new(&["Teams.exe".to_string()], log.clone());
+        let set_a = vec!["chrome.exe".to_string(), "spotify.exe".to_string()];
+        let set_b = vec!["chrome.exe".to_string()];
+        d.log_mismatch(&set_a);
+        d.log_mismatch(&set_a);
+        d.log_mismatch(&[]);
+        d.log_mismatch(&set_b);
+        drop(log);
+        drop(d);
+        let content = std::fs::read_to_string(dir.join("audio.log")).expect("read log");
+        let lines: Vec<&str> = content
+            .lines()
+            .filter(|l| l.contains("active sessions now"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "same set logs once, empty set logs nothing, changed set logs again: {content}"
+        );
+        assert!(lines[0].contains("chrome.exe, spotify.exe"));
+        assert!(lines[1].contains("chrome.exe") && !lines[1].contains("spotify.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

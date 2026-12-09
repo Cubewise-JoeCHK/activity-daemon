@@ -25,8 +25,9 @@
 //! - `ensure-run` - one supervision decision (heartbeat fresh = leave,
 //!   stale + dead lock holder = start, stale + wedged = kill and start);
 //!   used by the watchdog task, never logs usage.
-//! - `record start|stop` - manual mic-only recording via the watcher-audio
-//!   `record.json` control file (atomic write, `trigger: "cli"`).
+//! - `record start|stop` - manual meeting recording (screen + mic MP4,
+//!   WAV fallback) via the watcher-audio `record.json` control file
+//!   (atomic write, `trigger: "cli"`).
 //! - `update` / `update check` - self-update from GitHub Releases (issue
 //!   #17): sha256-verified download, `<exe>.old` rollback copy, graceful
 //!   restart, then a verified relaunch - when the new instance produces no
@@ -132,7 +133,8 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         data_dir: PathBuf,
     },
-    /// Manual meeting-audio recording (mic only; in-person meetings).
+    /// Manual meeting recording (screen + mic MP4, WAV fallback;
+    /// in-person meetings).
     Record {
         #[command(subcommand)]
         action: RecordAction,
@@ -156,7 +158,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum RecordAction {
-    /// Start recording the microphone (in-person meeting).
+    /// Start a manual meeting recording (in-person meeting).
     Start,
     /// Stop the active recording.
     Stop,

@@ -70,7 +70,7 @@ pub fn write_control_file(data_dir: &Path, action: RecordAction) -> Result<()> {
         .with_context(|| format!("cannot move {} into place", tmp.display()))?;
     match action {
         RecordAction::Start => println!(
-            "start requested: {} written; the audio watcher picks it up within ~500 ms (mic only)",
+            "start requested: {} written; the audio watcher picks it up within ~500 ms (screen + mic video, WAV fallback)",
             path.display()
         ),
         RecordAction::Stop => println!(

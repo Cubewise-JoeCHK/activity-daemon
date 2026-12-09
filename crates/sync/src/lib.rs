@@ -52,4 +52,6 @@ pub use plan::{
     media_put_url, parse_media_rel_path, plan_rows, sha256_file_hex, IngestAck, MediaPutAck,
     MediaRef, PlannedRow, RejectedItem, BACKOFF_BASE, MAX_BACKOFF,
 };
-pub use settings::{SyncSettings, DEFAULT_BATCH_SIZE, DEFAULT_INTERVAL_S};
+pub use settings::{
+    SyncSettings, DEFAULT_BATCH_SIZE, DEFAULT_INTERVAL_S, DEFAULT_MEDIA_UPLOAD_TIMEOUT_S,
+};
