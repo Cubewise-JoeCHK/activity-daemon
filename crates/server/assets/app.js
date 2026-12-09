@@ -1101,6 +1101,7 @@
     day: null, model: null, phase: "loading", req: 0, loadError: null,
     device: localStorage.getItem("dp-device") || null, devices: [],
     monitor: localStorage.getItem("dp-monitor") || null, monitors: [],
+    zoom: { scale: 1, tx: 0, ty: 0, drag: null },
     slot: 0, playing: false, speed: 1, selected: null, saving: false,
     cache: new Map(), queue: [], loadingCount: 0, shown: -1, shownImg: null, hasImage: false, hole: 0, metaKey: null,
     evidenceFor: null, evidenceCache: new Map(),
@@ -1346,6 +1347,59 @@
     }, 30);
   }
 
+  // In-player zoom (#118): wheel on the picture zooms the playing frame
+  // in place, drag pans, double-click resets - the zoom survives frame
+  // changes so a chosen region can be watched across the day.
+  function dpZoomTransform() {
+    const e = dpEls();
+    e.host.style.transform = `translate(${dp.zoom.tx}px, ${dp.zoom.ty}px) scale(${dp.zoom.scale})`;
+    e.host.style.cursor = dp.zoom.scale > 1 ? (dp.zoom.drag ? "grabbing" : "grab") : "zoom-in";
+  }
+
+  function dpZoomReset() {
+    dp.zoom.scale = 1;
+    dp.zoom.tx = 0;
+    dp.zoom.ty = 0;
+    dpZoomTransform();
+  }
+
+  function dpZoomApply(factor) {
+    if (!dp.hasImage) return;
+    dp.zoom.scale = Math.min(8, Math.max(1, dp.zoom.scale * factor));
+    if (dp.zoom.scale === 1) {
+      dp.zoom.tx = 0;
+      dp.zoom.ty = 0;
+    }
+    dpZoomTransform();
+  }
+
+  function dpZoomWire() {
+    const e = dpEls();
+    e.frame.addEventListener("wheel", (ev) => {
+      if (!dp.hasImage) return;
+      ev.preventDefault();
+      dpZoomApply(ev.deltaY < 0 ? 1.15 : 0.87);
+    }, { passive: false });
+    e.host.addEventListener("pointerdown", (ev) => {
+      if (dp.zoom.scale <= 1) return;
+      dp.zoom.drag = { x: ev.clientX, y: ev.clientY, tx: dp.zoom.tx, ty: dp.zoom.ty };
+      dpZoomTransform();
+      ev.preventDefault();
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (!dp.zoom.drag) return;
+      dp.zoom.tx = dp.zoom.drag.tx + (ev.clientX - dp.zoom.drag.x);
+      dp.zoom.ty = dp.zoom.drag.ty + (ev.clientY - dp.zoom.drag.y);
+      dpZoomTransform();
+    });
+    window.addEventListener("pointerup", () => {
+      if (!dp.zoom.drag) return;
+      dp.zoom.drag = null;
+      dpZoomTransform();
+    });
+    e.host.addEventListener("dblclick", dpZoomReset);
+  }
+
   function dpShowImage(img) {
     const e = dpEls();
     clearTimeout(dp.staleTimer);
@@ -1356,6 +1410,7 @@
       dp.shownImg = img;
     }
     dp.hasImage = true;
+    dpZoomTransform();
     if (!e.pane.hidden) dpPane(null);
   }
 
@@ -2262,6 +2317,7 @@
       }
       dpSetPhase("loading");
       dpRenderStats();
+      dpZoomReset();
       for (const el of [e.legend, e.pins, e.ruler, e.gaps, e.laneMeet, e.laneAfk, e.laneApps]) el.replaceChildren();
       dpRenderCard();
     }
@@ -2381,6 +2437,7 @@
       refreshDayPlayer();
     });
     dpLbWire();
+    dpZoomWire();
     e.tip.addEventListener("pointerenter", () => clearTimeout(dp.hideTimer));
     e.tip.addEventListener("pointerleave", dpHideTip);
     document.addEventListener("keydown", dpOnKeydown);
