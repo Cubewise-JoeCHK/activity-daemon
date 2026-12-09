@@ -2068,40 +2068,45 @@ fn frame_device_attribution(
 ) -> Result<Option<FrameDeviceIndex>, CoreError> {
     let mut paths = std::collections::HashMap::new();
     let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut rows_total = 0usize;
-    for dir_day in [Some(day), day.succ_opt()].into_iter().flatten() {
-        let (from, to) = local_day_bounds(dir_day)?;
-        let rows = {
-            let db = db
-                .lock()
-                .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
-            db.query_event_rows_in(Some(BUCKET_MEDIA), None, Some(&from), Some(&to))?
+    // Count inside the playback window (04:00 -> next-day 04:00), not the
+    // calendar day: a device that only recorded the next afternoon must
+    // not advertise 3,812 frames on the previous day's empty timeline
+    // (owner report on 2026-11-08/#118).
+    let (from, to) = playback_day_bounds(day)?;
+    let day_prefixes: Vec<String> = [Some(day), day.succ_opt()]
+        .into_iter()
+        .flatten()
+        .map(|dir_day| {
+            format!(
+                "media/frames/{}/{}/{}/",
+                dir_day.format("%Y"),
+                dir_day.format("%m"),
+                dir_day.format("%d")
+            )
+        })
+        .collect();
+    let rows = {
+        let db = db
+            .lock()
+            .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
+        db.query_event_rows_in(Some(BUCKET_MEDIA), None, Some(&from), Some(&to))?
+    };
+    for row in rows {
+        let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
         };
-        let prefix = format!(
-            "media/frames/{}/{}/{}/",
-            dir_day.format("%Y"),
-            dir_day.format("%m"),
-            dir_day.format("%d")
-        );
-        for row in rows {
-            rows_total += 1;
-            let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
-                continue;
-            };
-            let Some(path) = data.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            if !path.starts_with(&prefix) {
-                continue;
-            }
-            counts
-                .entry(row.device.clone())
-                .and_modify(|n| *n += 1)
-                .or_insert(1);
-            paths.insert(path.to_string(), row.device);
+        let Some(path) = data.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if !day_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+            continue;
         }
+        counts
+            .entry(row.device.clone())
+            .and_modify(|n| *n += 1)
+            .or_insert(1);
+        paths.insert(path.to_string(), row.device);
     }
-    let _ = rows_total;
     if paths.is_empty() {
         return Ok(None);
     }

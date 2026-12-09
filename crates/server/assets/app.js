@@ -1476,8 +1476,9 @@
       skeleton.append(dpNode("span"), dpNode("span"), dpNode("span"));
       e.pane.replaceChildren(skeleton);
     } else if (variant === "empty") {
-      box("#i-cal", "Nothing recorded on " + dp.day,
-        "No screen captures, window activity or meetings were found between 04:00 and 04:00 the next day. Pick another day above.");
+      const who = dp.device ? " for " + dp.device : "";
+      box("#i-cal", "Nothing recorded" + who + " on " + dp.day,
+        "No screen captures, window activity or meetings were found for this machine between 04:00 and 04:00 the next day. Pick another day or machine above.");
     } else if (variant === "error") {
       box("#i-alert", "Couldn't load " + dp.day, dp.loadError === "http"
         ? "The hub answered with an error. Try again in a moment; if it keeps failing, the problem is on the hub side."
