@@ -4267,6 +4267,7 @@ mod tests {
         assert_eq!(payload["windows"][0]["app"], "Excel.exe");
     }
 
+    #[tokio::test]
     async fn playback_dominant_monitor_keeps_playback_on_one_screen() {
         let dir = ExportTempDir::new("playback-dominant-monitor");
         let media_dir = dir.0.join("media");
@@ -4304,16 +4305,14 @@ mod tests {
         let frames = payload["frames"].as_array().expect("frames");
         assert_eq!(frames.len(), 3, "DISPLAY8 frame dropped: {frames:?}");
         for frame in frames {
-            assert!(
-                frame["url"]
-                    .as_str()
-                    .expect("url")
-                    .contains("dddd000000000004")
-                    == false
-            );
+            assert!(!frame["url"]
+                .as_str()
+                .expect("url")
+                .contains("dddd000000000004"));
         }
     }
 
+    #[tokio::test]
     async fn playback_unknown_device_is_400() {
         let dir = ExportTempDir::new("playback-unknown-device");
         let media_dir = dir.0.join("media");
@@ -4339,6 +4338,7 @@ mod tests {
         assert_eq!(response.status(), 400);
     }
 
+    #[tokio::test]
     async fn playback_rejects_invalid_day() {
         let dir = ExportTempDir::new("playback-badday");
         let state = AppState::open(&dir.0.join("activity.db"), dir.0.join("media")).expect("state");
