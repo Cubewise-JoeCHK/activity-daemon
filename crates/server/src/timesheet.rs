@@ -1856,8 +1856,15 @@ async fn api_playback(
             return bad_request("device has invalid characters");
         }
     }
-    let outcome =
-        tokio::task::spawn_blocking(move || playback_payload(&state, day, query.device)).await;
+    if let Some(monitor) = query.monitor.as_deref() {
+        if !valid_component(monitor) {
+            return bad_request("monitor has invalid characters");
+        }
+    }
+    let outcome = tokio::task::spawn_blocking(move || {
+        playback_payload(&state, day, query.device, query.monitor)
+    })
+    .await;
     match outcome {
         Ok(Ok(payload)) => json_response(StatusCode::OK, payload),
         Ok(Err(PlaybackError::BadRequest(msg))) => bad_request(msg),
@@ -1871,6 +1878,7 @@ async fn api_playback(
 #[derive(serde::Deserialize)]
 struct PlaybackQuery {
     device: Option<String>,
+    monitor: Option<String>,
 }
 
 /// Failure modes of [`playback_payload`]: the endpoint maps `BadRequest`
@@ -2060,40 +2068,45 @@ fn frame_device_attribution(
 ) -> Result<Option<FrameDeviceIndex>, CoreError> {
     let mut paths = std::collections::HashMap::new();
     let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut rows_total = 0usize;
-    for dir_day in [Some(day), day.succ_opt()].into_iter().flatten() {
-        let (from, to) = local_day_bounds(dir_day)?;
-        let rows = {
-            let db = db
-                .lock()
-                .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
-            db.query_event_rows_in(Some(BUCKET_MEDIA), None, Some(&from), Some(&to))?
+    // Count inside the playback window (04:00 -> next-day 04:00), not the
+    // calendar day: a device that only recorded the next afternoon must
+    // not advertise 3,812 frames on the previous day's empty timeline
+    // (owner report on 2026-11-08/#118).
+    let (from, to) = playback_day_bounds(day)?;
+    let day_prefixes: Vec<String> = [Some(day), day.succ_opt()]
+        .into_iter()
+        .flatten()
+        .map(|dir_day| {
+            format!(
+                "media/frames/{}/{}/{}/",
+                dir_day.format("%Y"),
+                dir_day.format("%m"),
+                dir_day.format("%d")
+            )
+        })
+        .collect();
+    let rows = {
+        let db = db
+            .lock()
+            .map_err(|_| CoreError::Config("database lock poisoned".to_string()))?;
+        db.query_event_rows_in(Some(BUCKET_MEDIA), None, Some(&from), Some(&to))?
+    };
+    for row in rows {
+        let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
         };
-        let prefix = format!(
-            "media/frames/{}/{}/{}/",
-            dir_day.format("%Y"),
-            dir_day.format("%m"),
-            dir_day.format("%d")
-        );
-        for row in rows {
-            rows_total += 1;
-            let Ok(data) = serde_json::from_str::<Value>(&row.data) else {
-                continue;
-            };
-            let Some(path) = data.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            if !path.starts_with(&prefix) {
-                continue;
-            }
-            counts
-                .entry(row.device.clone())
-                .and_modify(|n| *n += 1)
-                .or_insert(1);
-            paths.insert(path.to_string(), row.device);
+        let Some(path) = data.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if !day_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+            continue;
         }
+        counts
+            .entry(row.device.clone())
+            .and_modify(|n| *n += 1)
+            .or_insert(1);
+        paths.insert(path.to_string(), row.device);
     }
-    let _ = rows_total;
     if paths.is_empty() {
         return Ok(None);
     }
@@ -2254,13 +2267,14 @@ fn playback_payload(
     state: &AppState,
     day: NaiveDate,
     device: Option<String>,
+    monitor_param: Option<String>,
 ) -> Result<Value, PlaybackError> {
     let day_str = day.format("%Y-%m-%d").to_string();
     let (from, to) = playback_day_bounds(day)?;
     let attribution = frame_device_attribution(&state.db, day)?;
     let all_files = playback_frame_files(state.media_dir(), day);
-    let (chosen, monitor, devices) = match &attribution {
-        None => (None, None, Vec::new()),
+    let (chosen, monitor, devices, monitors) = match &attribution {
+        None => (None, None, Vec::new(), Vec::new()),
         Some(index) => {
             let chosen = match &device {
                 Some(requested) => {
@@ -2277,8 +2291,9 @@ fn playback_payload(
                     .map(|(d, _)| d.clone())
                     .expect("non-empty attribution"),
             };
-            // Dominant monitor of the chosen device (most frames; ties to
-            // the lowest DISPLAY number): playback stays on one screen.
+            // Monitors of the chosen device, busiest first; the dominant
+            // one (most frames; ties to the lowest DISPLAY number) keeps
+            // playback on one screen unless the request picks another.
             let device_frames: Vec<PlaybackFrame> = all_files
                 .iter()
                 .filter(|frame| {
@@ -2286,13 +2301,42 @@ fn playback_payload(
                 })
                 .cloned()
                 .collect();
-            let monitor = dominant_monitor(&device_frames);
+            let mut monitor_counts: std::collections::HashMap<&str, u64> =
+                std::collections::HashMap::new();
+            for frame in &device_frames {
+                monitor_counts
+                    .entry(frame.monitor.as_str())
+                    .and_modify(|n| *n += 1)
+                    .or_insert(1);
+            }
+            let mut monitor_counts: Vec<(String, u64)> = monitor_counts
+                .into_iter()
+                .map(|(m, n)| (m.to_string(), n))
+                .collect();
+            monitor_counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let monitor = match &monitor_param {
+                Some(requested) => {
+                    if !monitor_counts.iter().any(|(m, _)| m == requested) {
+                        return Err(PlaybackError::BadRequest(format!(
+                            "unknown monitor for {day_str}/{chosen}: {requested}"
+                        )));
+                    }
+                    requested.clone()
+                }
+                None => dominant_monitor(&device_frames).ok_or_else(|| {
+                    PlaybackError::BadRequest(format!("no monitors for {day_str}/{chosen}"))
+                })?,
+            };
             let devices = index
                 .frames_by_device
                 .iter()
                 .map(|(d, frames)| json!({ "device": d, "frames": frames }))
                 .collect::<Vec<_>>();
-            (Some(chosen), monitor, devices)
+            let monitors = monitor_counts
+                .iter()
+                .map(|(m, frames)| json!({ "monitor": m, "frames": frames }))
+                .collect::<Vec<_>>();
+            (Some(chosen), Some(monitor), devices, monitors)
         }
     };
     let monitor_filter = monitor.clone();
@@ -2370,6 +2414,8 @@ fn playback_payload(
         "day": day_str,
         "device": chosen,
         "devices": devices,
+        "monitor": monitor,
+        "monitors": monitors,
         "frames": frames
             .iter()
             .map(|frame| json!({ "ts": frame.ts.to_rfc3339(), "url": frame.url }))
@@ -4310,6 +4356,66 @@ mod tests {
                 .expect("url")
                 .contains("dddd000000000004"));
         }
+    }
+
+    #[tokio::test]
+    async fn playback_monitor_param_selects_screen_and_lists_monitors() {
+        let dir = ExportTempDir::new("playback-monitor-param");
+        let media_dir = dir.0.join("media");
+        let state = AppState::open(&dir.0.join("activity.db"), media_dir.clone()).expect("state");
+
+        for (stamp, sha) in [
+            ("100000", "dddd000000000001"),
+            ("102000", "dddd000000000002"),
+        ] {
+            write_monitor_frame_file(&media_dir, PLAYBACK_DAY, stamp, "DISPLAY7", sha);
+            insert_frame_index(&state, "gamma", PLAYBACK_DAY, stamp, "DISPLAY7", sha);
+        }
+        write_monitor_frame_file(
+            &media_dir,
+            PLAYBACK_DAY,
+            "103000",
+            "DISPLAY8",
+            "dddd000000000003",
+        );
+        insert_frame_index(
+            &state,
+            "gamma",
+            PLAYBACK_DAY,
+            "103000",
+            "DISPLAY8",
+            "dddd000000000003",
+        );
+
+        let app = crate::build_router(state);
+
+        // Default: dominant monitor (DISPLAY7), with the day's monitor
+        // inventory for the switcher.
+        let payload = response_json(get_playback(app.clone(), PLAYBACK_DAY).await).await;
+        assert_eq!(payload["monitor"], "DISPLAY7");
+        let monitors = payload["monitors"].as_array().expect("monitors");
+        assert_eq!(monitors.len(), 2);
+        assert_eq!(monitors[0]["monitor"], "DISPLAY7");
+        assert_eq!(monitors[0]["frames"], 2);
+        assert_eq!(monitors[1]["monitor"], "DISPLAY8");
+        assert_eq!(monitors[1]["frames"], 1);
+        assert_eq!(payload["frames"].as_array().expect("frames").len(), 2);
+
+        // Explicit pick: the other screen's single frame.
+        let payload =
+            response_json(get_playback_query(app.clone(), PLAYBACK_DAY, "monitor=DISPLAY8").await)
+                .await;
+        assert_eq!(payload["monitor"], "DISPLAY8");
+        let frames = payload["frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), 1, "DISPLAY8 strip: {frames:?}");
+        assert!(frames[0]["url"]
+            .as_str()
+            .expect("url")
+            .contains("dddd000000000003"));
+
+        // A screen the device never captured is a 400.
+        let response = get_playback_query(app, PLAYBACK_DAY, "monitor=DISPLAY9").await;
+        assert_eq!(response.status(), 400);
     }
 
     #[tokio::test]
