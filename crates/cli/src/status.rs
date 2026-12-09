@@ -11,8 +11,8 @@
 //!   already excludes AFK gaps
 //! - unsynced event count (the forwarder backlog)
 //! - database size on disk (main file + WAL + SHM)
-//! - frames and audio media bytes vs their rolling budgets
-//!   (`screen.max_total_mb` / `audio.max_total_mb`)
+//! - frames, audio and video media bytes vs their rolling budgets
+//!   (`screen.max_total_mb` / `audio.max_total_mb` / `video.max_total_mb`)
 //! - hub media retention stats (issue #38, best effort): `GET
 //!   /api/retention` on the configured hub - hot bytes by kind, bundle
 //!   count/bytes, months pending, next scheduled action. Absent when the
@@ -103,6 +103,8 @@ pub struct StatusReport {
     pub db_bytes: u64,
     pub frames: MediaUsage,
     pub audio: MediaUsage,
+    /// Meeting video usage vs its budget (#77).
+    pub video: MediaUsage,
     /// Hub media retention stats (issue #38); absent when the hub is
     /// unreachable or predates #38.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +252,10 @@ pub fn collect(cfg: &Config, now: DateTime<Local>) -> StatusReport {
         audio: MediaUsage {
             bytes: dir_size(&data_dir.join("media").join("audio")),
             budget_mb: cfg.audio.max_total_mb,
+        },
+        video: MediaUsage {
+            bytes: dir_size(&data_dir.join("media").join("video")),
+            budget_mb: cfg.video.max_total_mb,
         },
         retention: None,
     };
@@ -410,6 +416,11 @@ pub(crate) fn render_human(report: &StatusReport) -> String {
         human_bytes(report.audio.bytes),
         report.audio.budget_mb
     ));
+    out.push_str(&format!(
+        "  video:    {} / {} MB budget\n",
+        human_bytes(report.video.bytes),
+        report.video.budget_mb
+    ));
     if let Some(retention) = &report.retention {
         let state = if retention.enabled {
             format!("on (hot {}d)", retention.hot_days)
@@ -537,6 +548,15 @@ mod tests {
         .expect("insert afk");
         // Yesterday: must not leak into today's numbers.
         insert_window(&db, &local_ts(3, 9, 0), 9_999.0, "OldApp.exe", "old");
+        // One finished meeting video (#77): counts into report.video.bytes.
+        let video_dir = dir
+            .join("media")
+            .join("video")
+            .join("2026")
+            .join("12")
+            .join("05");
+        std::fs::create_dir_all(&video_dir).expect("mkdir video");
+        std::fs::write(video_dir.join("meet.mp4"), vec![0u8; 4096]).expect("write video");
 
         let cfg = Config {
             data_dir: dir.clone(),
@@ -568,6 +588,8 @@ mod tests {
         assert_eq!(report.frames.bytes, 0);
         assert_eq!(report.frames.budget_mb, cfg.screen.max_total_mb);
         assert_eq!(report.audio.budget_mb, cfg.audio.max_total_mb);
+        assert_eq!(report.video.bytes, 4096);
+        assert_eq!(report.video.budget_mb, cfg.video.max_total_mb);
 
         // Human rendering carries the essentials.
         let text = render_human(&report);
@@ -575,6 +597,8 @@ mod tests {
         assert!(text.contains("1h 30m"), "{text}");
         assert!(text.contains("unsynced"), "{text}");
         assert!(text.contains("daemon:"), "{text}");
+        assert!(text.contains("video:"), "{text}");
+        assert!(text.contains("4.0 KB /"), "{text}");
 
         // JSON payload round-trips through serde.
         let json = serde_json::to_string(&report).expect("serialize");

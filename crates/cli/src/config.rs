@@ -197,9 +197,10 @@ max_age_days = {screen_days}
 max_total_mb = {screen_mb}
 
 [audio]
-# Global hotkey that toggles manual (mic-only) recording.
+# Global hotkey that toggles manual meeting recording (screen + mic video;
+# WAV fallback when the encoder is unavailable).
 hotkey = "{hotkey}"
-# Conferencing apps that may auto-trigger recording (mic + loopback) while
+# Conferencing apps that may auto-trigger recording (screen + audio) while
 # they hold an active audio session.
 process_list = [{processes}]
 # Seconds a meeting keeps recording after the conferencing session ends.
@@ -208,6 +209,15 @@ grace_stop_s = {grace}
 max_age_days = {audio_days}
 # Rolling retention: total audio budget (MB).
 max_total_mb = {audio_mb}
+
+[video]
+# Meeting video (#75/#76): one MP4 (screen + audio) per meeting, encoded
+# at this frame rate.
+fps = {video_fps}
+# Rolling retention: drop videos older than this (days).
+max_age_days = {video_days}
+# Rolling retention: total video budget (MB); 10240 MB = 10 GB.
+max_total_mb = {video_mb}
 
 [sync]
 # Central hub over Tailscale (see docs/sync.md for the server side).
@@ -247,6 +257,9 @@ hide_console = "{hide_console}"
         grace = cfg.audio.grace_stop_s,
         audio_days = cfg.audio.max_age_days,
         audio_mb = cfg.audio.max_total_mb,
+        video_fps = cfg.video.fps,
+        video_days = cfg.video.max_age_days,
+        video_mb = cfg.video.max_total_mb,
         server_url = cfg.sync.server_url,
         device = cfg.sync.device_name,
         auto_update = cfg.sync.auto_update,
@@ -305,6 +318,7 @@ mod tests {
             "grace_stop_s",
             "hotkey",
             "process_list",
+            "fps",
             "max_age_days",
             "max_total_mb",
             "server_url",
@@ -338,6 +352,7 @@ mod tests {
         assert_eq!(first.config.poll_interval_s, 1);
         assert_eq!(first.config.screen.quality, 70);
         assert_eq!(first.config.audio.grace_stop_s, 10);
+        assert_eq!(first.config.video.fps, 5);
 
         // Second resolve loads the file; created stays false, values persist.
         let second = resolve(Some(&cfg_path)).expect("resolve loads file");

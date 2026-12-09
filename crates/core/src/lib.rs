@@ -12,6 +12,7 @@ pub mod storage;
 
 pub use config::{
     AudioConfig, Config, HideConsole, RunConfig, ScreenConfig, ScreenMonitors, SyncConfig,
+    VideoConfig,
 };
 pub use storage::{
     CoreError, Db, Event, EventEnvelope, EventRow, BUCKET_AFK, BUCKET_FRAME_ANALYSIS, BUCKET_MEDIA,

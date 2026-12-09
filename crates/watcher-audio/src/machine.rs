@@ -19,7 +19,9 @@
 /// What started (or labels) a recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trigger {
-    /// Manual trigger: hotkey or CLI; records mic only (in-person meetings).
+    /// Manual trigger: hotkey or CLI; records mic (in-person meetings)
+    /// plus best-effort system loopback (online meetings recorded by
+    /// hand - since #76, screen video is captured too).
     Manual,
     /// Auto trigger from a conferencing process; records mic + loopback.
     Auto(String),
@@ -32,11 +34,6 @@ impl Trigger {
             Trigger::Manual => "manual".to_string(),
             Trigger::Auto(process) => format!("auto_{process}"),
         }
-    }
-
-    /// Auto-trigger records mic + system loopback; manual records mic only.
-    pub fn uses_loopback(&self) -> bool {
-        matches!(self, Trigger::Auto(_))
     }
 }
 
@@ -388,8 +385,10 @@ mod tests {
     fn trigger_labels() {
         assert_eq!(Trigger::Manual.label(), "manual");
         assert_eq!(Trigger::Auto("ms-teams".into()).label(), "auto_ms-teams");
-        assert!(!Trigger::Manual.uses_loopback());
-        assert!(Trigger::Auto("zoom".into()).uses_loopback());
+        // Loopback capture is best-effort for every trigger since #76
+        // (issue #74 context: auto-trigger never fired live, so manual
+        // online-meeting recordings want remote voices too); the flag
+        // lives in the StartSpec, not in trigger semantics.
         assert_eq!(Source::Cli.label(), "cli");
         assert_eq!(Source::Hotkey.label(), "hotkey");
         assert_eq!(StopReason::AutoSessionLost.label(), "auto_session_lost");

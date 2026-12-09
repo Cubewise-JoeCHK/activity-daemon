@@ -2,7 +2,7 @@
 
 Personal activity collection daemon for a single owner: independent watcher
 plugins collect raw activity data (foreground windows, AFK state, screen
-frames, meeting audio) into a local-first SQLite store on Windows, then batch
+frames, meeting audio/video) into a local-first SQLite store on Windows, then batch
 forward everything to a central hub on the owner's WSL box over Tailscale -
 no byte ever leaves the owner's tailnet and no third-party service is
 involved. Raw data is collected first; classification, summaries, export and
@@ -19,7 +19,8 @@ need.
 | `activity-core` (crates/core) | lib | SQLite event store (WAL, rusqlite bundled) + TOML config |
 | `watcher-window` (crates/watcher-window) | lib | window/AFK session coalescing (Windows hooks land in #4) |
 | `watcher-screen` (crates/watcher-screen) | lib | per-monitor JPEG frame capture (content deduped) + rolling retention planner (#5) |
-| `watcher-audio` (crates/watcher-audio) | lib | meeting audio contract skeleton (#6) |
+| `watcher-audio` (crates/watcher-audio) | lib | meeting recorder: manual + conferencing auto-trigger, MP4 video with WAV fallback, retention (#6/#76) |
+| `watcher-video` (crates/watcher-video) | lib | meeting MP4 sink: Media Foundation H.264+AAC, crash-safe `.part` files (#75) |
 | `server` (crates/server) | bin | WSL central ingestion endpoint + read-only web UI (axum), deploy via Containerfile |
 | `activity-cli` (crates/cli) | bin | `activity-daemon` CLI: run / status / startup / install / ensure-run / record / update / usage |
 | `activity-update` (crates/update) | lib | shared release check + sha256 verification for both updaters (#17, #32) |
@@ -52,18 +53,23 @@ First `run` creates a fully commented config template with defaults at
 (`server_url`, `device_name`) once the hub exists.
 
 - **Where data lives**: `%APPDATA%\activity-daemon\data` by default -
-  `activity.db` (SQLite, WAL), `media\frames` + `media\audio` (media
-  pass-through, sync contract v2 #40: files are deleted locally once the
-  hub has durably accepted both the file (checksum-verified) and its index
-  row; the rolling retention budgets (`screen.max_total_mb` /
-  `max_age_days`, audio equivalents) stay on as a backstop for
-  hub-unreachable periods), `heartbeat` (liveness, rewritten every 5 s),
-  `daemon.lock` (single instance), `daemon.log` (+ `logs\audio.log`). The
-  hub holds raw media hot for 365 days as monthly `tar.zst` bundles, then
-  the bundles move to MinIO (`blob.joechowhk.internal`) as the permanent
-  tier (v1.2 lifecycle, implemented in #38/#39; see the `[retention]` /
-  `[retention.minio]` runbook in docs/sync.md). Stop with Ctrl+C; the
-  window watcher flushes its open session.
+  `activity.db` (SQLite, WAL), `media\frames` + `media\audio` +
+  `media\video` (media pass-through, sync contract v2 #40: files are
+  deleted locally once the hub has durably accepted both the file
+  (checksum-verified) and its index row; the rolling retention budgets
+  (`screen.max_total_mb` / `max_age_days`, audio + video equivalents) stay
+  on as a backstop for hub-unreachable periods and never delete a
+  not-yet-synced file), `heartbeat` (liveness, rewritten every 5 s),
+  `daemon.lock` (single instance), `daemon.log` (+ `logs\audio.log`).
+  **Meeting video is the space exception on limited disks**: local MP4s
+  are deleted only after the hub verifies the upload - while the hub is
+  unreachable the unsynced videos are kept, by design, and the budget
+  cannot touch them. The hub holds raw media hot for 365 days as monthly
+  `tar.zst` bundles, then the bundles move to MinIO
+  (`blob.joechowhk.internal`) as the permanent tier (v1.2 lifecycle,
+  implemented in #38/#39; see the `[retention]` / `[retention.minio]`
+  runbook in docs/sync.md). Stop with Ctrl+C; the window watcher flushes
+  its open session.
 - **Multi-monitor**: `screen.monitors` picks what the frame watcher
   captures - `all` (default, one frame per connected monitor) or
   `primary` (the v0.1 behavior). Frame files carry their monitor in the
@@ -72,10 +78,21 @@ First `run` creates a fully commented config template with defaults at
   secondary screen costs nothing while it is unchanged. All monitors
   share the `screen.max_total_mb` budget: with two similar screens the
   same budget holds roughly half the history - raise it to compensate.
+- **Meeting video** (#76): every meeting recording - manual or
+  auto-triggered - captures the primary screen + meeting audio into **one
+  MP4 per meeting** at `[video] fps` (H.264 + AAC via Windows Media
+  Foundation, no bundled encoder):
+  `media\video\<Y>\<M>\<D>\<YYYYMMDDTHHMMSS>_<manual|auto_<proc>>_video.mp4`.
+  If the screen capture or the video encoder cannot open or fails
+  mid-session, the session falls back to the audio-only WAV path
+  (`media\audio\...`, events land in the `meeting-audio` bucket instead of
+  `meeting-video`) and the fallback is logged loudly (`VIDEO FALLBACK`).
+  `[video]` retention mirrors the audio budget (`max_age_days` = 60,
+  `max_total_mb` = 10240 = 10 GB) and spares not-yet-synced files.
 - **`status`** (`--json` for machines): daemon running/stale/not-running
   from the heartbeat, current foreground app, active time today (window
   sessions since local midnight, AFK excluded), unsynced event count,
-  db size, frames/audio bytes vs their rolling budgets.
+  db size, frames/audio/video bytes vs their rolling budgets.
 - **`startup install`** registers autostart with a no-admin fallback chain
   (issue #29): the hidden Task Scheduler task "ActivityDaemon" (logon
   trigger, restart on failure 3x/1 min, working dir = data dir), then a
@@ -84,10 +101,11 @@ First `run` creates a fully commented config template with defaults at
   (e.g. "Access is denied." under corporate policy). It prints which
   mechanism won and its trade-off; `startup status` / `startup uninstall`
   manage all of them; `startup install --dry-run` previews everything.
-- **`record start` / `record stop`**: manual mic-only recording for
-  in-person meetings (writes the `record.json` control file the audio
-  watcher consumes; see watcher-audio crate docs). The global hotkey
-  (`ctrl+shift+alt+m`) does the same.
+- **`record start` / `record stop`**: manual meeting recording for
+  in-person meetings - screen + mic MP4 like every session (writes the
+  `record.json` control file the audio watcher consumes; see
+  watcher-audio crate docs). The global hotkey (`ctrl+shift+alt+m`) does
+  the same.
 
 Server side (WSL hub, ingest endpoints, tailscale wiring): see
 [docs/sync.md](docs/sync.md).
@@ -147,6 +165,11 @@ self-updates. The check is unauthenticated (60 requests/hour per IP - a
 daily check is comfortably inside it) and failures (network down, 403 rate
 limit, malformed JSON, no releases yet) are logged and ignored: the daemon
 keeps running and retries after the interval.
+
+Releases are cut by the Gitea Actions pipeline (issue #58): the Gitea
+mirror (git.joechowhk.internal) builds both binaries when a `v*` tag syncs
+and publishes the four assets to the GitHub Release for the tag - GitHub
+hosts the release, Gitea runs the pipeline (see docs/process.md).
 
 Config (`[sync]` in config.toml):
 
@@ -317,9 +340,10 @@ instead:
   Non-Windows platforms ignore this setting.
 - **Tray icon** (Windows; the process would otherwise be invisible):
   - tooltip reflects version + health: `activity-daemon v0.1.2: active`,
-    `activity-daemon v0.1.2: recording` (while the meeting-audio watcher is
-    recording), or `activity-daemon v0.1.2: heartbeat stale` (no fresh
-    heartbeat file - refreshed every second),
+    `activity-daemon v0.1.2: recording` (while a meeting recording runs -
+    the newest `meeting-video` or legacy `meeting-audio` event within 7
+    days says `start`), or `activity-daemon v0.1.2: heartbeat stale` (no
+    fresh heartbeat file - refreshed every second),
   - right-click menu: **Open dashboard** (the hub web UI at the configured
     `[sync] server_url`, opened in the default browser - no URL to
     remember), **Update now** (runs the same update path as the manual
