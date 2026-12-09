@@ -1,0 +1,585 @@
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "triggers": {
+      "Recurrence": {
+        "type": "Recurrence",
+        "inputs": {
+          "recurrence": {
+            "frequency": "Day",
+            "interval": 1,
+            "timeZone": "Asia/Hong_Kong",
+            "schedule": {
+              "hours": ["17"],
+              "minutes": ["30"]
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "Init_Project_rows": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Project_rows", "type": "array", "value": [] }
+          ]
+        },
+        "runAfter": {}
+      },
+      "Init_Matched_event_ids": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Matched_event_ids", "type": "array", "value": [] }
+          ]
+        },
+        "runAfter": { "Init_Project_rows": ["Succeeded"] }
+      },
+      "Init_Matched_email_ids": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Matched_email_ids", "type": "array", "value": [] }
+          ]
+        },
+        "runAfter": { "Init_Matched_event_ids": ["Succeeded"] }
+      },
+      "Init_Unclassified_titles": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Unclassified_titles", "type": "array", "value": [] }
+          ]
+        },
+        "runAfter": { "Init_Matched_email_ids": ["Succeeded"] }
+      },
+      "Init_var_hit": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "var_hit", "type": "boolean", "value": false }
+          ]
+        },
+        "runAfter": { "Init_Unclassified_titles": ["Succeeded"] }
+      },
+      "Init_Proj_minutes": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Proj_minutes", "type": "integer", "value": 0 }
+          ]
+        },
+        "runAfter": { "Init_var_hit": ["Succeeded"] }
+      },
+      "Init_Proj_titles": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Proj_titles", "type": "array", "value": [] }
+          ]
+        },
+        "runAfter": { "Init_Proj_minutes": ["Succeeded"] }
+      },
+      "Init_Proj_emails": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Proj_emails", "type": "integer", "value": 0 }
+          ]
+        },
+        "runAfter": { "Init_Proj_titles": ["Succeeded"] }
+      },
+      "Init_Proj_email_subjects": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Proj_email_subjects", "type": "array", "value": [] }
+          ]
+        },
+        "runAfter": { "Init_Proj_emails": ["Succeeded"] }
+      },
+      "Init_Unclassified_minutes": {
+        "type": "InitializeVariable",
+        "inputs": {
+          "variables": [
+            { "name": "Unclassified_minutes", "type": "integer", "value": 0 }
+          ]
+        },
+        "runAfter": { "Init_Proj_email_subjects": ["Succeeded"] }
+      },
+      "Compose_day_window": {
+        "type": "Compose",
+        "inputs": "@{convertToUtc(concat(formatDateTime(convertFromUtc(utcNow(), 'Asia/Hong_Kong'), 'yyyy-MM-dd'), 'T00:00:00.0000000'), 'Asia/Hong_Kong')}",
+        "runAfter": { "Init_Unclassified_minutes": ["Succeeded"] }
+      },
+      "Get_my_profile": {
+        "type": "OpenApiConnection",
+        "inputs": {
+          "host": {
+            "connectionName": "shared_office365users",
+            "operationId": "MyProfile_V2",
+            "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365users"
+          },
+          "parameters": {}
+        },
+        "runAfter": { "Compose_day_window": ["Succeeded"] }
+      },
+      "Get_projects": {
+        "type": "OpenApiConnection",
+        "inputs": {
+          "host": {
+            "connectionName": "shared_sharepointonline",
+            "operationId": "GetItems",
+            "apiId": "/providers/Microsoft.PowerApps/apis/shared_sharepointonline"
+          },
+          "parameters": {
+            "dataset": "https://YOURTENANT.sharepoint.com/sites/YOURSITE",
+            "tableId": "Projects",
+            "$top": 100
+          }
+        },
+        "runAfter": { "Compose_day_window": ["Succeeded"] }
+      },
+      "Get_calendar_events": {
+        "type": "OpenApiConnection",
+        "inputs": {
+          "host": {
+            "connectionName": "shared_office365",
+            "operationId": "GetCalendarViewV3",
+            "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365"
+          },
+          "parameters": {
+            "calendarId": "Calendar",
+            "startTime": "@{outputs('Compose_day_window')}",
+            "endTime": "@{utcNow()}",
+            "$top": 100
+          }
+        },
+        "runAfter": { "Compose_day_window": ["Succeeded"] }
+      },
+      "Get_inbox_emails": {
+        "type": "OpenApiConnection",
+        "inputs": {
+          "host": {
+            "connectionName": "shared_office365",
+            "operationId": "GetEmailsV3",
+            "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365"
+          },
+          "parameters": {
+            "folderPath": "Inbox",
+            "fetchOnlyUnread": false,
+            "fetchOnlyWithAttachment": false,
+            "top": 50
+          }
+        },
+        "runAfter": { "Compose_day_window": ["Succeeded"] }
+      },
+      "Get_sent_emails": {
+        "type": "OpenApiConnection",
+        "inputs": {
+          "host": {
+            "connectionName": "shared_office365",
+            "operationId": "GetEmailsV3",
+            "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365"
+          },
+          "parameters": {
+            "folderPath": "Sent Items",
+            "fetchOnlyUnread": false,
+            "fetchOnlyWithAttachment": false,
+            "top": 50
+          }
+        },
+        "runAfter": { "Compose_day_window": ["Succeeded"] }
+      },
+      "Filter_emails_today": {
+        "type": "Query",
+        "inputs": {
+          "from": "@union(coalesce(body('Get_inbox_emails')?['value'], createArray()), coalesce(body('Get_sent_emails')?['value'], createArray()))",
+          "where": "@greaterOrEquals(ticks(parseDateTime(coalesce(item()?['receivedDateTime'], utcNow()))), ticks(outputs('Compose_day_window')))"
+        },
+        "runAfter": {
+          "Get_inbox_emails": ["Succeeded"],
+          "Get_sent_emails": ["Succeeded"]
+        }
+      },
+      "For_each_project": {
+        "type": "Foreach",
+        "foreach": "@body('Get_projects')?['value']",
+        "actions": {
+          "Reset_var_hit": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "var_hit",
+              "value": false
+            },
+            "runAfter": {}
+          },
+          "Reset_Proj_minutes": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "Proj_minutes",
+              "value": 0
+            },
+            "runAfter": { "Reset_var_hit": ["Succeeded"] }
+          },
+          "Reset_Proj_titles": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "Proj_titles",
+              "value": "@{createArray()}"
+            },
+            "runAfter": { "Reset_Proj_minutes": ["Succeeded"] }
+          },
+          "Reset_Proj_emails": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "Proj_emails",
+              "value": 0
+            },
+            "runAfter": { "Reset_Proj_titles": ["Succeeded"] }
+          },
+          "Reset_Proj_email_subjects": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "Proj_email_subjects",
+              "value": "@{createArray()}"
+            },
+            "runAfter": { "Reset_Proj_emails": ["Succeeded"] }
+          },
+          "Filter_project_keywords": {
+            "type": "Query",
+            "inputs": {
+              "from": "@split(coalesce(items('For_each_project')?['Keywords'], ''), ';')",
+              "where": "@greater(length(trim(item())), 0)"
+            },
+            "runAfter": { "Reset_Proj_email_subjects": ["Succeeded"] }
+          },
+          "For_each_event": {
+            "type": "Foreach",
+            "foreach": "@body('Get_calendar_events')?['value']",
+            "actions": {
+              "Condition_event_valid": {
+                "type": "If",
+                "expression": "@and(not(equals(coalesce(items('For_each_event')?['isCancelled'], false), true)), not(equals(coalesce(items('For_each_event')?['isAllDay'], false), true)))",
+                "actions": {
+                  "Reset_var_hit_event": {
+                    "type": "SetVariable",
+                    "inputs": {
+                      "name": "var_hit",
+                      "value": false
+                    },
+                    "runAfter": {}
+                  },
+                  "For_each_keyword": {
+                    "type": "Foreach",
+                    "foreach": "@body('Filter_project_keywords')",
+                    "actions": {
+                      "Condition_keyword_hit": {
+                        "type": "If",
+                        "expression": "@contains(toLower(concat(coalesce(items('For_each_event')?['subject'], ''), ' ', coalesce(items('For_each_event')?['bodyPreview'], ''))), toLower(trim(item())))",
+                        "actions": {
+                          "Set_hit_true": {
+                            "type": "SetVariable",
+                            "inputs": {
+                              "name": "var_hit",
+                              "value": true
+                            },
+                            "runAfter": {}
+                          }
+                        },
+                        "runAfter": {}
+                      }
+                    },
+                    "runAfter": { "Reset_var_hit_event": ["Succeeded"] }
+                  },
+                  "Condition_event_matched": {
+                    "type": "If",
+                    "expression": "@variables('var_hit')",
+                    "actions": {
+                      "Append_event_id": {
+                        "type": "AppendToArrayVariable",
+                        "inputs": {
+                          "name": "Matched_event_ids",
+                          "value": "@{items('For_each_event')?['id']}"
+                        },
+                        "runAfter": {}
+                      },
+                      "Add_event_minutes": {
+                        "type": "SetVariable",
+                        "inputs": {
+                          "name": "Proj_minutes",
+                          "value": "@{add(variables('Proj_minutes'), div(sub(ticks(coalesce(items('For_each_event')?['end']?['dateTime'], utcNow())), ticks(coalesce(items('For_each_event')?['start']?['dateTime'], utcNow()))), 600000000))}"
+                        },
+                        "runAfter": { "Append_event_id": ["Succeeded"] }
+                      },
+                      "Append_event_title": {
+                        "type": "AppendToArrayVariable",
+                        "inputs": {
+                          "name": "Proj_titles",
+                          "value": "@{coalesce(items('For_each_event')?['subject'], '(untitled event)')}"
+                        },
+                        "runAfter": { "Add_event_minutes": ["Succeeded"] }
+                      }
+                    },
+                    "runAfter": { "For_each_keyword": ["Succeeded"] }
+                  }
+                },
+                "runAfter": {}
+              }
+            },
+            "runAfter": { "Filter_project_keywords": ["Succeeded"] }
+          },
+          "For_each_email": {
+            "type": "Foreach",
+            "foreach": "@body('Filter_emails_today')",
+            "actions": {
+              "Reset_var_hit_email": {
+                "type": "SetVariable",
+                "inputs": {
+                  "name": "var_hit",
+                  "value": false
+                },
+                "runAfter": {}
+              },
+              "For_each_keyword_email": {
+                "type": "Foreach",
+                "foreach": "@body('Filter_project_keywords')",
+                "actions": {
+                  "Condition_keyword_hit_email": {
+                    "type": "If",
+                    "expression": "@contains(toLower(concat(coalesce(items('For_each_email')?['subject'], ''), ' ', coalesce(items('For_each_email')?['bodyPreview'], ''))), toLower(trim(item())))",
+                    "actions": {
+                      "Set_hit_true_email": {
+                        "type": "SetVariable",
+                        "inputs": {
+                          "name": "var_hit",
+                          "value": true
+                        },
+                        "runAfter": {}
+                      }
+                    },
+                    "runAfter": {}
+                  }
+                },
+                "runAfter": { "Reset_var_hit_email": ["Succeeded"] }
+              },
+              "Condition_email_matched": {
+                "type": "If",
+                "expression": "@variables('var_hit')",
+                "actions": {
+                  "Append_email_id": {
+                    "type": "AppendToArrayVariable",
+                    "inputs": {
+                      "name": "Matched_email_ids",
+                      "value": "@{items('For_each_email')?['id']}"
+                    },
+                    "runAfter": {}
+                  },
+                  "Increment_Proj_emails": {
+                    "type": "SetVariable",
+                    "inputs": {
+                      "name": "Proj_emails",
+                      "value": "@{add(variables('Proj_emails'), 1)}"
+                    },
+                    "runAfter": { "Append_email_id": ["Succeeded"] }
+                  },
+                  "Append_email_subject": {
+                    "type": "AppendToArrayVariable",
+                    "inputs": {
+                      "name": "Proj_email_subjects",
+                      "value": "@{coalesce(items('For_each_email')?['subject'], '(no subject)')}"
+                    },
+                    "runAfter": { "Increment_Proj_emails": ["Succeeded"] }
+                  }
+                },
+                "runAfter": { "For_each_keyword_email": ["Succeeded"] }
+              }
+            },
+            "runAfter": { "For_each_event": ["Succeeded"] }
+          },
+          "Condition_project_has_data": {
+            "type": "If",
+            "expression": "@or(greater(variables('Proj_minutes'), 0), or(greater(length(variables('Proj_titles')), 0), greater(variables('Proj_emails'), 0)))",
+            "actions": {
+              "Compose_project_row": {
+                "type": "Compose",
+                "inputs": {
+                  "Date": "@{formatDateTime(convertFromUtc(utcNow(), 'Asia/Hong_Kong'), 'yyyy-MM-dd')}",
+                  "Project": "@{coalesce(items('For_each_project')?['Title'], 'Unnamed project')}",
+                  "Hours": "@{formatNumber(div(float(variables('Proj_minutes')), 60), '0.00')}",
+                  "Description": "@{trim(concat(join(take(variables('Proj_titles'), 4), '; '), if(greater(variables('Proj_emails'), 0), concat(if(greater(length(variables('Proj_titles')), 0), '; ', ''), toString(variables('Proj_emails')), ' email(s): ', join(take(variables('Proj_email_subjects'), 3), '; ')), '')))}"
+                },
+                "runAfter": {}
+              },
+              "Append_project_row": {
+                "type": "AppendToArrayVariable",
+                "inputs": {
+                  "name": "Project_rows",
+                  "value": "@{body('Compose_project_row')}"
+                },
+                "runAfter": { "Compose_project_row": ["Succeeded"] }
+              }
+            },
+            "runAfter": { "For_each_email": ["Succeeded"] }
+          }
+        },
+        "runAfter": {
+          "Get_projects": ["Succeeded"],
+          "Get_calendar_events": ["Succeeded"],
+          "Filter_emails_today": ["Succeeded"]
+        }
+      },
+      "Filter_unmatched_events": {
+        "type": "Query",
+        "inputs": {
+          "from": "@body('Get_calendar_events')?['value']",
+          "where": "@not(contains(variables('Matched_event_ids'), item()?['id']))"
+        },
+        "runAfter": { "For_each_project": ["Succeeded"] }
+      },
+      "Filter_unmatched_emails": {
+        "type": "Query",
+        "inputs": {
+          "from": "@body('Filter_emails_today')",
+          "where": "@not(contains(variables('Matched_email_ids'), item()?['id']))"
+        },
+        "runAfter": { "For_each_project": ["Succeeded"] }
+      },
+      "For_each_unmatched_event": {
+        "type": "Foreach",
+        "foreach": "@body('Filter_unmatched_events')",
+        "actions": {
+          "Add_unmatched_minutes": {
+            "type": "SetVariable",
+            "inputs": {
+              "name": "Unclassified_minutes",
+              "value": "@{add(variables('Unclassified_minutes'), div(sub(ticks(coalesce(items('For_each_unmatched_event')?['end']?['dateTime'], utcNow())), ticks(coalesce(items('For_each_unmatched_event')?['start']?['dateTime'], utcNow()))), 600000000))}"
+            },
+            "runAfter": {}
+          },
+          "Append_unmatched_title": {
+            "type": "AppendToArrayVariable",
+            "inputs": {
+              "name": "Unclassified_titles",
+              "value": "@{coalesce(items('For_each_unmatched_event')?['subject'], '(untitled event)')}"
+            },
+            "runAfter": { "Add_unmatched_minutes": ["Succeeded"] }
+          }
+        },
+        "runAfter": {
+          "Filter_unmatched_events": ["Succeeded"],
+          "Filter_unmatched_emails": ["Succeeded"]
+        }
+      },
+      "Condition_unmatched_exists": {
+        "type": "If",
+        "expression": "@or(greater(length(body('Filter_unmatched_events')), 0), greater(length(body('Filter_unmatched_emails')), 0))",
+        "actions": {
+          "Compose_unclassified_row": {
+            "type": "Compose",
+            "inputs": {
+              "Date": "@{formatDateTime(convertFromUtc(utcNow(), 'Asia/Hong_Kong'), 'yyyy-MM-dd')}",
+              "Project": "Unclassified",
+              "Hours": "@{formatNumber(div(float(variables('Unclassified_minutes')), 60), '0.00')}",
+              "Description": "@{trim(concat(if(greater(length(variables('Unclassified_titles')), 0), concat(toString(length(variables('Unclassified_titles'))), ' event(s): ', join(take(variables('Unclassified_titles'), 3), '; '), ' · '), ''), toString(length(body('Filter_unmatched_emails'))), ' unmatched email(s) — add keywords to Projects list'))}"
+            },
+            "runAfter": {}
+          },
+          "Append_unclassified_row": {
+            "type": "AppendToArrayVariable",
+            "inputs": {
+              "name": "Project_rows",
+              "value": "@{body('Compose_unclassified_row')}"
+            },
+            "runAfter": { "Compose_unclassified_row": ["Succeeded"] }
+          }
+        },
+        "runAfter": { "For_each_unmatched_event": ["Succeeded"] }
+      },
+      "Condition_has_rows": {
+        "type": "If",
+        "expression": "@greater(length(variables('Project_rows')), 0)",
+        "actions": {
+          "Create_CSV_table": {
+            "type": "Table",
+            "inputs": {
+              "from": "@variables('Project_rows')",
+              "format": "CSV",
+              "columns": "custom",
+              "values": [
+                { "key": "Date", "value": "@{item()['Date']}" },
+                { "key": "Project", "value": "@{item()['Project']}" },
+                { "key": "Hours", "value": "@{item()['Hours']}" },
+                { "key": "Description", "value": "@{item()['Description']}" }
+              ]
+            },
+            "runAfter": {}
+          },
+          "Create_file": {
+            "type": "OpenApiConnection",
+            "inputs": {
+              "host": {
+                "connectionName": "shared_onedriveforbusiness",
+                "operationId": "CreateFile",
+                "apiId": "/providers/Microsoft.PowerApps/apis/shared_onedriveforbusiness"
+              },
+              "parameters": {
+                "name": "@{concat('timesheet-', formatDateTime(convertFromUtc(utcNow(), 'Asia/Hong_Kong'), 'yyyy-MM-dd-HHmmss'), '.csv')}",
+                "path": "/Timesheet",
+                "content": "@{body('Create_CSV_table')}"
+              }
+            },
+            "runAfter": { "Create_CSV_table": ["Succeeded"] }
+          },
+          "Select_bullets": {
+            "type": "Select",
+            "inputs": {
+              "from": "@variables('Project_rows')",
+              "select": {
+                "Line": "@{concat(item()['Project'], ' — ', item()['Hours'], 'h — ', item()['Description'])}"
+              }
+            },
+            "runAfter": {}
+          },
+          "Join_bullets": {
+            "type": "Join",
+            "inputs": {
+              "from": "@body('Select_bullets')",
+              "joinWith": "\n"
+            },
+            "runAfter": { "Select_bullets": ["Succeeded"] }
+          },
+          "Send_digest_email": {
+            "type": "OpenApiConnection",
+            "inputs": {
+              "host": {
+                "connectionName": "shared_office365",
+                "operationId": "SendEmailV3",
+                "apiId": "/providers/Microsoft.PowerApps/apis/shared_office365"
+              },
+              "parameters": {
+                "To": "@{body('Get_my_profile')?['mail']}",
+                "Subject": "@{concat('Timesheet context — ', formatDateTime(convertFromUtc(utcNow(), 'Asia/Hong_Kong'), 'yyyy-MM-dd'))}",
+                "Body": "@{concat('Per-project context for today:\n\n', body('Join_bullets'), '\n\nCSV saved to OneDrive: /Timesheet/', outputs('Create_file')?['body']?['Name'], '\n\nHours = calendar meeting time only. Email/Teams signals appear as evidence in Description. Anything under \"Unclassified\" means the Projects list keywords missed it — add keywords and rerun.')}",
+                "Attachments": [
+                  {
+                    "Name": "@{outputs('Create_file')?['body']?['Name']}",
+                    "ContentBytes": "@{body('Create_file')}"
+                  }
+                ]
+              }
+            },
+            "runAfter": {
+              "Create_file": ["Succeeded"],
+              "Join_bullets": ["Succeeded"]
+            }
+          }
+        },
+        "runAfter": { "Condition_unmatched_exists": ["Succeeded"] }
+      }
+    },
+    "outputs": {}
+  }
+}
