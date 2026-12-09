@@ -1,0 +1,17 @@
+[Unit]
+Description=chat-archiver: nightly Teams chat archive into hub media/chats (issue #111)
+# Deploy: copy to ~/.config/containers/systemd/chat-archiver.container.
+# The service is started by chat-archiver.timer (deployed to
+# ~/.config/systemd/user/) - do not enable the service directly.
+
+[Container]
+Image=localhost/chat-archiver:latest
+EnvironmentFile=%h/.config/containers/systemd/chat-archiver.env
+Environment=CHAT_ARCHIVER_DATA=/data
+Environment=TZ=Asia/Hong_Kong
+Volume=%h/chat-archiver-data:/data
+Network=host
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
