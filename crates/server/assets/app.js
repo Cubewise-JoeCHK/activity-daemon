@@ -1084,7 +1084,9 @@
   const DP_CHECK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const DP_QMARK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.6 6.1c.1-1.6 1.3-2.7 2.9-2.7 1.7 0 2.9 1.1 2.9 2.6 0 1.3-.7 1.9-1.7 2.6-.9.6-1.2 1.1-1.2 2v.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="8.5" cy="13.3" r="1.15" fill="currentColor"/></svg>';
   const DP_IDS = {
-    root: "day-player", date: "dp-date", prevDay: "dp-prev", nextDay: "dp-next", device: "dp-device",
+    root: "day-player", date: "dp-date", prevDay: "dp-prev", nextDay: "dp-next", device: "dp-device", screen: "dp-screen",
+    enlarge: "dp-enlarge", lb: "dp-lightbox", lbImg: "dp-lb-img", lbStage: "dp-lb-stage",
+    lbClose: "dp-lb-close", lbIn: "dp-lb-zoom-in", lbOut: "dp-lb-zoom-out", lbReset: "dp-lb-zoom-reset",
     statActive: "dp-stat-active", statMeet: "dp-stat-meet", statQ: "dp-stat-q",
     meta: "dp-meta", wellbar: "dp-wellbar", clock: "dp-clock", nextday: "dp-nextday", frame: "dp-frame", host: "dp-host",
     pane: "dp-pane", spinner: "dp-spinner", transport: "dp-transport",
@@ -1098,6 +1100,7 @@
   const dp = {
     day: null, model: null, phase: "loading", req: 0, loadError: null,
     device: localStorage.getItem("dp-device") || null, devices: [],
+    monitor: localStorage.getItem("dp-monitor") || null, monitors: [],
     slot: 0, playing: false, speed: 1, selected: null, saving: false,
     cache: new Map(), queue: [], loadingCount: 0, shown: -1, shownImg: null, hasImage: false, hole: 0, metaKey: null,
     evidenceFor: null, evidenceCache: new Map(),
@@ -2074,22 +2077,144 @@
     dp.devices = list.map((d) => d.device);
     dp.device = payload.device || null;
     if (dp.device) localStorage.setItem("dp-device", dp.device);
-    if (!e.device) return;
-    if (!list.length) {
-      e.device.hidden = true;
-      e.device.replaceChildren();
-      return;
+    if (e.device) {
+      if (!list.length) {
+        e.device.hidden = true;
+        e.device.replaceChildren();
+      } else {
+        e.device.hidden = false;
+        e.device.replaceChildren(
+          ...list.map((d) => {
+            const opt = document.createElement("option");
+            opt.value = d.device;
+            opt.textContent = `${d.device} · ${d.frames} frames`;
+            opt.selected = d.device === dp.device;
+            return opt;
+          }),
+        );
+      }
     }
-    e.device.hidden = false;
-    e.device.replaceChildren(
-      ...list.map((d) => {
-        const opt = document.createElement("option");
-        opt.value = d.device;
-        opt.textContent = `${d.device} · ${d.frames} frames`;
-        opt.selected = d.device === dp.device;
-        return opt;
-      }),
-    );
+    // Screen picker (#118): the monitors of the effective device.
+    const screens = Array.isArray(payload.monitors) ? payload.monitors : [];
+    dp.monitors = screens.map((m) => m.monitor);
+    dp.monitor = payload.monitor || null;
+    if (dp.monitor) localStorage.setItem("dp-monitor", dp.monitor);
+    if (e.screen) {
+      if (screens.length < 2) {
+        e.screen.hidden = true;
+        e.screen.replaceChildren();
+      } else {
+        e.screen.hidden = false;
+        e.screen.replaceChildren(
+          ...screens.map((m) => {
+            const opt = document.createElement("option");
+            opt.value = m.monitor;
+            opt.textContent = `${m.monitor} · ${m.frames} frames`;
+            opt.selected = m.monitor === dp.monitor;
+            return opt;
+          }),
+        );
+      }
+    }
+  }
+
+  // Frame lightbox (#118): full-size inspection of the shown capture.
+  const dpLb = { open: false, scale: 1, tx: 0, ty: 0, drag: null, opener: null };
+
+  function dpLbTransform() {
+    const e = dpEls();
+    e.lbImg.style.transform = `translate(${dpLb.tx}px, ${dpLb.ty}px) scale(${dpLb.scale})`;
+    e.lbImg.style.cursor = dpLb.scale > 1 ? (dpLb.drag ? "grabbing" : "grab") : "default";
+  }
+
+  function dpLbReset() {
+    dpLb.scale = 1;
+    dpLb.tx = 0;
+    dpLb.ty = 0;
+    dpLbTransform();
+  }
+
+  function dpLbZoom(factor) {
+    dpLb.scale = Math.min(8, Math.max(1, dpLb.scale * factor));
+    if (dpLb.scale === 1) {
+      dpLb.tx = 0;
+      dpLb.ty = 0;
+    }
+    dpLbTransform();
+  }
+
+  function dpLbClose() {
+    if (!dpLb.open) return;
+    const e = dpEls();
+    dpLb.open = false;
+    e.lb.hidden = true;
+    e.lbImg.src = "";
+    document.removeEventListener("keydown", dpLbKeys);
+    if (dpLb.opener && dpLb.opener.focus) dpLb.opener.focus();
+    dpLb.opener = null;
+  }
+
+  function dpLbKeys(ev) {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      dpLbClose();
+    } else if (ev.key === "+" || ev.key === "=") {
+      ev.preventDefault();
+      dpLbZoom(1.25);
+    } else if (ev.key === "-") {
+      ev.preventDefault();
+      dpLbZoom(0.8);
+    } else if (ev.key === "0") {
+      ev.preventDefault();
+      dpLbReset();
+    }
+  }
+
+  function dpLbOpen() {
+    if (dp.shown < 0 || !dp.model || !dp.model.frames[dp.shown]) return;
+    const e = dpEls();
+    dpLb.opener = document.activeElement;
+    dpLb.open = true;
+    e.lbImg.src = dp.model.frames[dp.shown].url;
+    e.lb.hidden = false;
+    dpLbReset();
+    e.lbClose.focus();
+    document.addEventListener("keydown", dpLbKeys);
+  }
+
+  function dpLbWire() {
+    const e = dpEls();
+    if (!e.lb) return;
+    e.enlarge.addEventListener("click", dpLbOpen);
+    e.lbClose.addEventListener("click", dpLbClose);
+    e.lbIn.addEventListener("click", () => dpLbZoom(1.25));
+    e.lbOut.addEventListener("click", () => dpLbZoom(0.8));
+    e.lbReset.addEventListener("click", dpLbReset);
+    e.lb.addEventListener("mousedown", (ev) => {
+      if (ev.target === e.lb) dpLbClose();
+    });
+    e.lbStage.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      dpLbZoom(ev.deltaY < 0 ? 1.15 : 0.87);
+    }, { passive: false });
+    e.lbImg.addEventListener("dblclick", dpLbReset);
+    e.lbImg.addEventListener("pointerdown", (ev) => {
+      if (dpLb.scale <= 1) return;
+      dpLb.drag = { x: ev.clientX, y: ev.clientY, tx: dpLb.tx, ty: dpLb.ty };
+      dpLbTransform();
+      ev.preventDefault();
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (!dpLb.drag) return;
+      dpLb.tx = dpLb.drag.tx + (ev.clientX - dpLb.drag.x);
+      dpLb.ty = dpLb.drag.ty + (ev.clientY - dpLb.drag.y);
+      dpLbTransform();
+    });
+    window.addEventListener("pointerup", () => {
+      if (!dpLb.drag) return;
+      dpLb.drag = null;
+      dpLbTransform();
+    });
   }
 
   function dpApply(payload, quiet) {
@@ -2097,6 +2222,7 @@
     const m = buildDayModel(payload);
     dp.model = m;
     dp.day = m.day;
+    dpEls().enlarge.disabled = m.empty || m.frames.length === 0;
     if (!quiet && dp.slot < 0) dp.slot = m.firstSlot >= 0 ? m.firstSlot : 0;
     if (dp.selected !== null && !m.questions.some((q) => q.id === dp.selected)) dp.selected = null;
     if (dp.evidenceFor !== null && !m.questions.some((q) => q.id === dp.evidenceFor)) dp.evidenceFor = null;
@@ -2139,12 +2265,23 @@
       dpRenderCard();
     }
     e.date.value = day;
+    const params = new URLSearchParams();
+    if (dp.device) params.set("device", dp.device);
+    if (dp.monitor) params.set("monitor", dp.monitor);
+    const qs = params.toString();
     try {
-      const deviceQuery = dp.device ? `?device=${encodeURIComponent(dp.device)}` : "";
-      const payload = await fetchJSON(`/api/timesheet/playback/${day}${deviceQuery}`);
+      const payload = await fetchJSON(`/api/timesheet/playback/${day}${qs ? "?" + qs : ""}`);
       if (token !== dp.req) return;
       dpApply(payload, quiet);
     } catch (err) {
+      // A stored screen the current day/device never captured (400):
+      // drop it once and fall back to the dominant monitor (#118).
+      if (err.status === 400 && dp.monitor && !quiet) {
+        dp.monitor = null;
+        localStorage.removeItem("dp-monitor");
+        refreshDayPlayer({ quiet: false });
+        return;
+      }
       if (token !== dp.req || quiet) return;
       dp.loadError = err.status ? "http" : "network";
       dpSetPhase("error");
@@ -2226,11 +2363,23 @@
       dp.device = e.device.value || null;
       if (dp.device) localStorage.setItem("dp-device", dp.device);
       else localStorage.removeItem("dp-device");
+      // Monitors belong to the machine: drop the picked screen so the
+      // server falls back to the new device's dominant one (#118).
+      dp.monitor = null;
+      localStorage.removeItem("dp-monitor");
       dp.cache.clear();
       dp.selected = null;
       dp.evidenceFor = null;
       refreshDayPlayer();
     });
+    e.screen.addEventListener("change", () => {
+      dp.monitor = e.screen.value || null;
+      if (dp.monitor) localStorage.setItem("dp-monitor", dp.monitor);
+      else localStorage.removeItem("dp-monitor");
+      dp.cache.clear();
+      refreshDayPlayer();
+    });
+    dpLbWire();
     e.tip.addEventListener("pointerenter", () => clearTimeout(dp.hideTimer));
     e.tip.addEventListener("pointerleave", dpHideTip);
     document.addEventListener("keydown", dpOnKeydown);

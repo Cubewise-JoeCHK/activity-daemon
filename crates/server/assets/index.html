@@ -170,6 +170,8 @@
                 <button type="button" class="icon-btn sm" id="dp-next" title="Next day" aria-label="Next day"><svg><use href="#i-chevr"/></svg></button>
                 <label class="vh" for="dp-device">Machine</label>
                 <select id="dp-device" class="dp-device" title="Machine whose day is played" hidden></select>
+                <label class="vh" for="dp-screen">Screen</label>
+                <select id="dp-screen" class="dp-device" title="Screen (monitor) of the selected machine" hidden></select>
               </div>
               <dl class="dp-stats">
                 <div class="dp-stat"><dt>Active</dt><dd id="dp-stat-active">…</dd></div>
@@ -180,7 +182,10 @@
             <div class="dp-well">
               <div class="dp-wellbar" id="dp-wellbar" hidden>
                 <div class="dp-meta" id="dp-meta"></div>
-                <div class="dp-clockwrap"><span class="dp-nextday" id="dp-nextday" hidden>Next day</span><span class="dp-clock" id="dp-clock">--:--</span></div>
+                <div class="dp-clockwrap">
+                  <button type="button" class="icon-btn sm" id="dp-enlarge" title="Enlarge frame (Esc closes)" aria-label="Enlarge frame" disabled><svg aria-hidden="true"><use href="#i-search"/></svg></button>
+                  <span class="dp-nextday" id="dp-nextday" hidden>Next day</span><span class="dp-clock" id="dp-clock">--:--</span>
+                </div>
               </div>
               <div class="dp-frame" id="dp-frame">
                 <div class="dp-host" id="dp-host"></div>
@@ -214,6 +219,18 @@
               <ul class="dp-legend" id="dp-legend" aria-label="Timeline legend"></ul>
             </div>
           </section>
+          <div class="dp-lightbox" id="dp-lightbox" role="dialog" aria-modal="true" aria-label="Enlarged frame" hidden>
+            <div class="dp-lb-bar">
+              <span class="dp-lb-hint">Wheel: zoom · Drag: pan · Double-click: reset · Esc: close</span>
+              <span class="dp-lb-btns">
+                <button type="button" class="icon-btn sm" id="dp-lb-zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+                <button type="button" class="icon-btn sm" id="dp-lb-zoom-reset" title="Reset zoom" aria-label="Reset zoom">1:1</button>
+                <button type="button" class="icon-btn sm" id="dp-lb-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+                <button type="button" class="icon-btn sm" id="dp-lb-close" title="Close (Esc)" aria-label="Close enlarged frame">✕</button>
+              </span>
+            </div>
+            <div class="dp-lb-stage" id="dp-lb-stage"><img id="dp-lb-img" alt="Enlarged capture" draggable="false"></div>
+          </div>
           <div id="ts-rows"><div class="empty">Loading…</div></div>
         </div>
       </main>
