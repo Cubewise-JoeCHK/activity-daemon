@@ -2086,7 +2086,10 @@ fn frame_device_attribution(
             if !path.starts_with(&prefix) {
                 continue;
             }
-            counts.entry(row.device.clone()).and_modify(|n| *n += 1).or_insert(1);
+            counts
+                .entry(row.device.clone())
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
             paths.insert(path.to_string(), row.device);
         }
     }
@@ -2114,11 +2117,17 @@ fn dominant_monitor(frames: &[PlaybackFrame]) -> Option<String> {
     };
     let mut counts: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
     for frame in frames {
-        counts.entry(frame.monitor.as_str()).and_modify(|n| *n += 1).or_insert(1);
+        counts
+            .entry(frame.monitor.as_str())
+            .and_modify(|n| *n += 1)
+            .or_insert(1);
     }
     counts
         .into_iter()
-        .min_by(|a, b| b.1.cmp(&a.1).then(monitor_number(a.0).cmp(&monitor_number(b.0))))
+        .min_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(monitor_number(a.0).cmp(&monitor_number(b.0)))
+        })
         .map(|(monitor, _)| monitor.to_string())
 }
 
@@ -2272,7 +2281,9 @@ fn playback_payload(
             // the lowest DISPLAY number): playback stays on one screen.
             let device_frames: Vec<PlaybackFrame> = all_files
                 .iter()
-                .filter(|frame| index.paths.get(&frame.path_key).map(String::as_str) == Some(chosen.as_str()))
+                .filter(|frame| {
+                    index.paths.get(&frame.path_key).map(String::as_str) == Some(chosen.as_str())
+                })
                 .cloned()
                 .collect();
             let monitor = dominant_monitor(&device_frames);
@@ -2342,7 +2353,12 @@ fn playback_payload(
                 question
                     .evidence
                     .first()
-                    .map(|frame| index.paths.get(frame.frame_path.as_str()).map(String::as_str))
+                    .map(|frame| {
+                        index
+                            .paths
+                            .get(frame.frame_path.as_str())
+                            .map(String::as_str)
+                    })
                     .unwrap_or(None)
                     .is_none_or(|device| device == chosen)
             })
@@ -3809,11 +3825,7 @@ mod tests {
     }
 
     /// Same request with an optional query string (e.g. `?device=beta`).
-    async fn get_playback_query(
-        app: Router,
-        day: &str,
-        query: &str,
-    ) -> axum::http::Response<Body> {
+    async fn get_playback_query(app: Router, day: &str, query: &str) -> axum::http::Response<Body> {
         let suffix = if query.is_empty() {
             String::new()
         } else {
@@ -3850,13 +3862,22 @@ mod tests {
             sha
         );
         let db = state.db.lock().expect("db lock");
-        db.insert_event(&media_frame_row(&issue99_ts(dir_day, hour, minute), &rel_path, sha), device)
-            .expect("insert media row");
+        db.insert_event(
+            &media_frame_row(&issue99_ts(dir_day, hour, minute), &rel_path, sha),
+            device,
+        )
+        .expect("insert media row");
     }
 
     /// Raw frame file fixture with an explicit monitor (`DISPLAY1` unless
     /// a multi-monitor test says otherwise).
-    fn write_monitor_frame_file(media_dir: &Path, day: &str, hhmmss: &str, monitor: &str, sha: &str) {
+    fn write_monitor_frame_file(
+        media_dir: &Path,
+        day: &str,
+        hhmmss: &str,
+        monitor: &str,
+        sha: &str,
+    ) {
         let dir = frame_fixture_dir(media_dir, day);
         std::fs::create_dir_all(&dir).expect("frame dir");
         std::fs::write(
@@ -4185,19 +4206,32 @@ mod tests {
             write_monitor_frame_file(&media_dir, PLAYBACK_DAY, stamp, "DISPLAY1", sha);
             insert_frame_index(&state, "alpha", PLAYBACK_DAY, stamp, "DISPLAY1", sha);
         }
-        for (stamp, sha) in [("101000", "bbbb000000000001"), ("103000", "bbbb000000000002")] {
+        for (stamp, sha) in [
+            ("101000", "bbbb000000000001"),
+            ("103000", "bbbb000000000002"),
+        ] {
             write_monitor_frame_file(&media_dir, PLAYBACK_DAY, stamp, "DISPLAY2", sha);
             insert_frame_index(&state, "beta", PLAYBACK_DAY, stamp, "DISPLAY2", sha);
         }
         {
             let db = state.db.lock().expect("db lock");
             db.insert_event(
-                &window_row(&issue99_ts(PLAYBACK_DAY, 10, 0), 600.0, "Code.exe", "editor"),
+                &window_row(
+                    &issue99_ts(PLAYBACK_DAY, 10, 0),
+                    600.0,
+                    "Code.exe",
+                    "editor",
+                ),
                 "alpha",
             )
             .expect("insert");
             db.insert_event(
-                &window_row(&issue99_ts(PLAYBACK_DAY, 10, 10), 600.0, "Excel.exe", "sheet"),
+                &window_row(
+                    &issue99_ts(PLAYBACK_DAY, 10, 10),
+                    600.0,
+                    "Excel.exe",
+                    "sheet",
+                ),
                 "beta",
             )
             .expect("insert");
@@ -4248,8 +4282,21 @@ mod tests {
             write_monitor_frame_file(&media_dir, PLAYBACK_DAY, stamp, "DISPLAY7", sha);
             insert_frame_index(&state, "gamma", PLAYBACK_DAY, stamp, "DISPLAY7", sha);
         }
-        write_monitor_frame_file(&media_dir, PLAYBACK_DAY, "103000", "DISPLAY8", "dddd000000000004");
-        insert_frame_index(&state, "gamma", PLAYBACK_DAY, "103000", "DISPLAY8", "dddd000000000004");
+        write_monitor_frame_file(
+            &media_dir,
+            PLAYBACK_DAY,
+            "103000",
+            "DISPLAY8",
+            "dddd000000000004",
+        );
+        insert_frame_index(
+            &state,
+            "gamma",
+            PLAYBACK_DAY,
+            "103000",
+            "DISPLAY8",
+            "dddd000000000004",
+        );
 
         let app = crate::build_router(state);
         let payload = response_json(get_playback(app, PLAYBACK_DAY).await).await;
@@ -4257,11 +4304,13 @@ mod tests {
         let frames = payload["frames"].as_array().expect("frames");
         assert_eq!(frames.len(), 3, "DISPLAY8 frame dropped: {frames:?}");
         for frame in frames {
-            assert!(frame["url"]
-                .as_str()
-                .expect("url")
-                .contains("dddd000000000004")
-                == false);
+            assert!(
+                frame["url"]
+                    .as_str()
+                    .expect("url")
+                    .contains("dddd000000000004")
+                    == false
+            );
         }
     }
 
@@ -4269,8 +4318,21 @@ mod tests {
         let dir = ExportTempDir::new("playback-unknown-device");
         let media_dir = dir.0.join("media");
         let state = AppState::open(&dir.0.join("activity.db"), media_dir.clone()).expect("state");
-        write_monitor_frame_file(&media_dir, PLAYBACK_DAY, "100000", "DISPLAY1", "eeee000000000001");
-        insert_frame_index(&state, "alpha", PLAYBACK_DAY, "100000", "DISPLAY1", "eeee000000000001");
+        write_monitor_frame_file(
+            &media_dir,
+            PLAYBACK_DAY,
+            "100000",
+            "DISPLAY1",
+            "eeee000000000001",
+        );
+        insert_frame_index(
+            &state,
+            "alpha",
+            PLAYBACK_DAY,
+            "100000",
+            "DISPLAY1",
+            "eeee000000000001",
+        );
 
         let app = crate::build_router(state);
         let response = get_playback_query(app, PLAYBACK_DAY, "device=ghost").await;
