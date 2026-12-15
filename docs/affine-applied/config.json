@@ -1,0 +1,10 @@
+{
+  "$schema": "https://github.com/toeverything/affine/releases/latest/download/config.schema.json",
+  "server": {
+    "name": "AFFiNE Self-hosted",
+    "externalUrl": "http://workspace.joechowhk.internal"
+  },
+  "copilot": {
+    "enabled": false
+  }
+}

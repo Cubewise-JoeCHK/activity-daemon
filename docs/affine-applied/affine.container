@@ -1,0 +1,35 @@
+# AFFiNE app (activity-daemon #120) — official ghcr image pinned to the
+# latest stable 0.27.x (0.27.5 is still beta as of 2026-12-15). 3010 is the
+# image's own port (official compose maps 3010:3010); the caddy vhost
+# workspace.joechowhk.internal proxies to affine:3010 via devbox-shared —
+# no PublishPort: the tailnet reaches AFFiNE only through caddy. 0.27 config
+# is config.json (/opt/affine/config), not env vars; affine.env carries the
+# two env vars the Rust runtime still needs (AFFiNE discussion #15553).
+# AFFINE_INDEXER_ENABLED=false per the official compose (lexical search
+# would need a separate Manticore container — not this stage).
+[Unit]
+Description=AFFiNE knowledge base (0.27.4, rootless podman)
+BindsTo=affine.target
+Requires=affine-postgres.service affine-redis.service affine-migration.service
+After=affine-postgres.service affine-redis.service affine-migration.service
+
+[Container]
+ContainerName=affine
+Image=ghcr.io/toeverything/affine:0.27.4
+Network=affine.network
+Network=devbox-shared.network
+Volume=/srv/affine/storage:/root/.affine/storage
+Volume=/opt/affine/config:/root/.affine/config
+EnvironmentFile=/opt/affine/quadlets/env/affine.env
+HealthCmd=node /root/.affine/config/healthcheck.js
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=5
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

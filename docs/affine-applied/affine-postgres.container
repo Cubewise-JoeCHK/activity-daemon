@@ -1,0 +1,28 @@
+# AFFiNE metadata/doc database — pgvector pg16 per the official 0.27.x
+# compose. Own instance: the shared devbox postgres belongs to other stacks
+# (activity-daemon #120). Data on /srv (box rule: /opt definitions, /srv
+# data); keep-id maps the image's postgres user (999) to host joechk so the
+# data tree stays joechk-owned, same convention as airflow3-postgres.
+# Private affine.network only — no devbox-shared, not caddy-reachable.
+[Unit]
+Description=AFFiNE database (pgvector pg16, rootless podman)
+BindsTo=affine.target
+
+[Container]
+ContainerName=affine-postgres
+Image=docker.io/pgvector/pgvector:pg16
+EnvironmentFile=/opt/affine/quadlets/env/affine-postgres.env
+UserNS=keep-id:uid=999,gid=999
+Volume=/srv/affine/postgres:/var/lib/postgresql/data
+Network=affine.network
+HealthCmd=pg_isready -U affine -d affine
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=5s
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

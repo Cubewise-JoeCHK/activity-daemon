@@ -1,0 +1,12 @@
+# Group lifecycle for the AFFiNE stack (mirrors airflow3.target): one
+# command stops/starts everything. Members BindsTo this target so
+# `systemctl --user stop affine.target` takes them all down; `start` pulls
+# them up in dependency order (app is After= migration, which is After=
+# postgres/redis and health-gated).
+[Unit]
+Description=AFFiNE stack (postgres, redis, migration, app)
+Wants=affine-postgres.service affine-redis.service affine-migration.service affine.service
+After=affine-network.service
+
+[Install]
+WantedBy=default.target

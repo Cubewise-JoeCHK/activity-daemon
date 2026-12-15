@@ -1,0 +1,22 @@
+# AFFiNE predeploy migration — the official compose's affine_migration
+# one-shot (node ./scripts/self-host-predeploy.js), hand-written instead of
+# a quadlet: quadlet generates `podman run -d` under Type=notify (started =
+# container started), so systemd could never observe migration completion;
+# a foreground podman run under Type=oneshot can. The ExecStartPre loops
+# wait for the podman-native healthchecks to pass (After= only orders unit
+# start, not container health). Runs on every boot before affine.service
+# (Requires/After there); the predeploy is idempotent by design.
+[Unit]
+Description=AFFiNE predeploy migration (one-shot)
+BindsTo=affine.target
+Wants=affine-postgres.service affine-redis.service
+After=affine-postgres.service affine-redis.service
+Before=affine.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=600
+ExecStartPre=/bin/sh -c 'until /usr/bin/podman healthcheck run affine-postgres >/dev/null 2>&1; do sleep 3; done'
+ExecStartPre=/bin/sh -c 'until /usr/bin/podman healthcheck run affine-redis >/dev/null 2>&1; do sleep 3; done'
+ExecStart=/usr/bin/podman run --rm --replace --name affine-migration --cgroups=split --network systemd-affine --env-file /opt/affine/quadlets/env/affine.env -v /srv/affine/storage:/root/.affine/storage -v /opt/affine/config:/root/.affine/config ghcr.io/toeverything/affine:0.27.4 node ./scripts/self-host-predeploy.js
+SyslogIdentifier=affine-migration
