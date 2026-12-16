@@ -59,7 +59,7 @@ deployment).
 
 ## The app is local-first — how the vhost reaches it
 
-Three deliberate defenses in the product had to be routed around for the
+Four deliberate defenses in the product had to be routed around for the
 vhost exposure the issue mandates (all verified live):
 
 1. **Loopback bind** — the server binds `127.0.0.1` only
@@ -74,6 +74,23 @@ vhost exposure the issue mandates (all verified live):
 3. **Loopback-Host refusal** — `/api`, `/v1` and `/brain-mcp` admit only a
    loopback Host header (`localhost`, `127.0.0.1`, `[::1]`). Route: the
    caddy block rewrites `header_up Host localhost:3312`.
+4. **Origin gate** (`api-origin-gate`, #129 regression 2) — requests
+   carrying an `Origin` header are admitted only for the app's single
+   self-origin (`e.origin ?? i.host`-derived: `http://localhost:3312`
+   through the Host rewrite; probed live: that one passes, everything
+   else 403 `urn:openknowledge:error:invalid-origin`, including
+   `Origin: null`). **No config allowlist exists** — the gate's
+   `admitOrigin`/`isOriginAllowed` extension points are code-level hooks
+   injected by embedding layers (desktop app), not settings. Browsers send
+   Origin on same-origin non-GET requests (and every WebSocket
+   handshake), so after the TLS fix the editor shell loaded but every
+   write ping 403'd and the UI showed "This brain's server stopped /
+   edits buffered in this window". Route: the caddy block strips Origin
+   entirely (`header_up -Origin`) — the gate admits no-Origin clients by
+   design (that is the documented CLI/agent path), and the browser calls
+   are same-origin, so CORS never blocks them (the app emits no
+   Access-Control-Allow-Origin on admitted requests — verified live;
+   Referer is not consulted by the gate — verified live).
 
 Net effect: once a request reaches the app it is treated as machine-local
 and fully trusted. The ONLY access control for the whole brain is the
@@ -86,8 +103,8 @@ TLS (since the #129 regression follow-up, same day): the vhost is
 **scheme-less with `tls internal`** — TLS terminates at caddy with the
 devbox Caddy CA (the git-vhost pattern), and the http leg 308s to https.
 The upstream path is untouched: caddy still speaks plain http to the socat
-forwarder with the same header surgery, so all three local-first defenses
-above behave identically on both legs (re-verified live after the switch —
+forwarder with the same header surgery, so all local-first defenses above
+behave identically on both legs (re-verified live after the switch —
 see the verification record). The scheme-less form (vs the git vhost's
 http+https twin blocks) is deliberate: the plain-http UI was the broken
 one, so the http leg must redirect, not answer.
@@ -103,6 +120,15 @@ one, so the http leg must redirect, not answer.
   server surface.
 - Accepted risk recorded in the issue (#129 acceptance 5). Revisit if the
   tailnet ever grows beyond the owner's devices.
+- **Security note (Origin strip, #129 regression 2)**: the origin gate was
+  the app's last "is this really my own UI?" check, and caddy now strips
+  Origin before the app sees it — so browser-origin traffic (editor
+  writes, WebSocket collab) is admitted through caddy exactly like agent
+  traffic. The app's own defenses (loopback bind, host/origin gates) no
+  longer constrain what passes the vhost at all; **the `.internal` DNS
+  posture (tailnet/WARP + dnsmasq wildcard) remains the sole network
+  gate**, consistent with the no-auth caveat above. Nothing about the
+  direct container-to-container MCP path changes.
 - **Owner browser note (TLS)**: the cert is issued by the devbox Caddy
   internal CA, so the FIRST visit warns until the Caddy root CA is trusted.
   Trusting the CA is the OWNER's decision (PM will offer the install);
@@ -295,3 +321,35 @@ they belong to.
     canary — the MCP transport itself answered 200.)
 - Owner follow-up (PM): offer the Caddy root CA trust install; until then
   the browser cert warning click-through restores the full UI.
+
+### Origin-gate regression fix (2026-12-17, live; #129 follow-up 2)
+
+- Symptom (owner): editor shell loads but the app reports "This brain's
+  server stopped / Your edits are kept in this window. Restart the server
+  to keep saving." Server was healthy the whole time — the logs showed 403
+  `urn:openknowledge:error:invalid-origin` from `api-origin-gate`.
+- Diagnosis confirmed live: browsers send `Origin` on same-origin non-GET
+  requests and WS handshakes; the gate admits only the app's single
+  self-origin (`http://localhost:3312` as seen through the Host rewrite —
+  probed: that value 200, the vhost origin and every other value 403,
+  `Origin: null` also 403, Referer ignored). No config allowlist exists
+  (gate hooks are code-level injection points, not settings).
+- Fix: `header_up -Origin` in the ok vhost block — Origin stripped before
+  the app; the gate's documented no-Origin (CLI/agent) admission path
+  applies. Browser calls are same-origin so CORS never blocks them
+  (verified: the app emits no Access-Control-Allow-Origin on admitted
+  requests). Applied with the documented cloudflared-coupled reload
+  sequence (4th run, no wedge).
+- Before/after (WSL, `https://ok.joechowhk.internal/v1/docs` with
+  `Origin: https://ok.joechowhk.internal`):
+  - Before the fix: **403** `urn:openknowledge:error:invalid-origin`.
+  - After the fix: **200**. Same for the UI page and from Windows
+    (`curl.exe -k` + Origin → 200).
+  - Write path with browser Origin: POST `/brain-mcp` `tools/call` (`exec`
+    `true`) → **200**, exitCode 0.
+- Unaffected paths re-verified after the fix: container-to-container MCP
+  (openknowledge:3312 direct) full verifier `write` run green — update
+  (version `…e84.3` → `…e84.4`, commentCount 2) and comment thread
+  `thr_072j5ye6gv91n9m76zpd30q4q2` created + listed; TLS legs unchanged
+  (https 200 / http 308); hub http+https 200, git http 200; caddy +
+  cloudflared active, no wedge.
