@@ -1,0 +1,10 @@
+# AFFiNE private cluster network (Internal=true, like airflow3): postgres and
+# redis resolve ONLY here, so nothing else on the devbox-shared network can
+# reach them. The affine app ALSO joins devbox-shared.network — that is what
+# lets the caddy vhost use `affine:3010` as its upstream. Quadlet-generated
+# networks get the systemd- prefix: the real name is systemd-affine.
+[Unit]
+Description=AFFiNE private cluster network (internal; rootless podman)
+
+[Network]
+Internal=true

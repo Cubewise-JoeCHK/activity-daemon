@@ -1,0 +1,22 @@
+# AFFiNE queue/pubsub broker (activity-daemon #120) — deliberately ephemeral
+# (no volume): the official self-host compose mounts none, broker contents
+# are transient. Private affine.network only.
+[Unit]
+Description=AFFiNE broker (redis, rootless podman)
+BindsTo=affine.target
+
+[Container]
+ContainerName=affine-redis
+Image=docker.io/library/redis:8.2-bookworm
+Network=affine.network
+HealthCmd=redis-cli ping
+HealthInterval=10s
+HealthTimeout=30s
+HealthRetries=50
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
