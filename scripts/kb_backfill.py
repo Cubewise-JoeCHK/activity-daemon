@@ -70,6 +70,7 @@ CHAT_MAX_MESSAGES = 50
 LLM_TIMEOUT_SECONDS = 900
 LLM_MAX_TOKENS = 16384
 LLM_ATTEMPTS = 3
+BRAIN_ATTEMPTS = 3
 INTERNAL_CODE = "C000P000"
 REVIEW_PLACEHOLDER = "（摘要未產出，需人工檢視）"
 FINANCIAL_OMITTED = "（財務細節略）"
@@ -565,23 +566,37 @@ class Brain:
     def _request(self, method, path, payload=None):
         url = f"{self.base_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            url,
-            data=data,
-            method=method.upper(),
-            headers={
-                "Content-Type": "application/json",
-                "openknowledge-brain-id": self.brain_id,
-                "openknowledge-session-id": self.session_id,
-                "openknowledge-session-name": self.session_name,
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, context=self.context, timeout=120) as response:
-                return response.status, json.load(response)
-        except urllib.error.HTTPError as error:
-            body_text = error.read().decode("utf-8", "replace")
-            return error.code, json.loads(body_text) if body_text.strip().startswith("{") else {"raw": body_text}
+        last_error = None
+        for attempt in range(1, BRAIN_ATTEMPTS + 1):
+            request = urllib.request.Request(
+                url,
+                data=data,
+                method=method.upper(),
+                headers={
+                    "Content-Type": "application/json",
+                    "openknowledge-brain-id": self.brain_id,
+                    "openknowledge-session-id": self.session_id,
+                    "openknowledge-session-name": self.session_name,
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, context=self.context, timeout=120) as response:
+                    return response.status, json.load(response)
+            except urllib.error.HTTPError as error:
+                body_text = error.read().decode("utf-8", "replace")
+                body = json.loads(body_text) if body_text.strip().startswith("{") else {"raw": body_text}
+                if error.code in (502, 503, 504) and attempt < BRAIN_ATTEMPTS:
+                    last_error = f"HTTP {error.code} {body_text[:200]}"
+                    time.sleep(5 * attempt)
+                    continue
+                return error.code, body
+            except (urllib.error.URLError, OSError) as error:
+                last_error = str(error)
+                if attempt < BRAIN_ATTEMPTS:
+                    time.sleep(5 * attempt)
+                    continue
+                raise RuntimeError(f"{method.upper()} {path} transport failed: {error}") from error
+        raise RuntimeError(f"{method.upper()} {path} failed after {BRAIN_ATTEMPTS} attempt(s): {last_error}")
 
     def document_exists(self, brain_path):
         status, _body = self._request(
@@ -694,34 +709,34 @@ def publish_meetings(args, brain, project_pairs):
         audio_paths = [relative_media_path(args.media_dir, p) for p in find_audio_files(args.media_dir, timestamp)]
         transcript_rel = relative_media_path(args.media_dir, transcript_path)
         print(f"[{index}/{len(transcripts)}] {timestamp} -> {brain_path}", flush=True)
-        exists = False
-        if not args.dry_run:
-            exists = brain.document_exists(brain_path)
-            if exists and not args.rewrite:
-                print("  exists, skipped", flush=True)
-                published["exists"] += 1
-                continue
         try:
+            exists = False
+            if not args.dry_run:
+                exists = brain.document_exists(brain_path)
+                if exists and not args.rewrite:
+                    print("  exists, skipped", flush=True)
+                    published["exists"] += 1
+                    continue
             prompt = build_meeting_prompt(read_transcript(transcript_path), project_pairs)
             reply = llm_complete(args.lemonade_url, args.model, SYSTEM_PROMPT, prompt)
             analysis = extract_json(reply)
             _guess, _review, content = render_meeting_doc(timestamp, analysis, project_map, audio_paths, transcript_rel)
+            if args.dry_run:
+                print(f"  --- dry-run preview of {brain_path} ---", flush=True)
+                print("\n".join(content.splitlines()[:18]), flush=True)
+                published["skipped_dry"] += 1
+                continue
+            summary = f"kb-backfill 會議摘要 {timestamp[0:4]}-{timestamp[4:6]}-{timestamp[6:8]} {timestamp[9:11]}:{timestamp[11:13]}"
+            if exists and args.rewrite:
+                outcome = brain.replace_document(brain_path, content, summary)
+            else:
+                outcome = brain.create_document(brain_path, content, summary)
+            published[outcome] = published.get(outcome, 0) + 1
+            print(f"  {outcome}", flush=True)
         except (RuntimeError, ValueError, json.JSONDecodeError, OSError) as error:
             print(f"  FAILED {timestamp}: {error}", flush=True)
             failures.append(timestamp)
             continue
-        if args.dry_run:
-            print(f"  --- dry-run preview of {brain_path} ---", flush=True)
-            print("\n".join(content.splitlines()[:18]), flush=True)
-            published["skipped_dry"] += 1
-            continue
-        summary = f"kb-backfill 會議摘要 {timestamp[0:4]}-{timestamp[4:6]}-{timestamp[6:8]} {timestamp[9:11]}:{timestamp[11:13]}"
-        if exists and args.rewrite:
-            outcome = brain.replace_document(brain_path, content, summary)
-        else:
-            outcome = brain.create_document(brain_path, content, summary)
-        published[outcome] = published.get(outcome, 0) + 1
-        print(f"  {outcome}", flush=True)
     print(f"done: {published}; failures: {len(failures)}", flush=True)
     if failures:
         print("failed meetings: " + ", ".join(failures), flush=True)
@@ -745,14 +760,14 @@ def publish_chats(args, brain, project_pairs):
     for index, (date, chat_files) in enumerate(days.items(), start=1):
         brain_path = chat_doc_path(date)
         print(f"[{index}/{len(days)}] {date} ({len(chat_files)} chats) -> {brain_path}", flush=True)
-        exists = False
-        if not args.dry_run:
-            exists = brain.document_exists(brain_path)
-            if exists and not args.rewrite:
-                print("  exists, skipped", flush=True)
-                published["exists"] += 1
-                continue
         try:
+            exists = False
+            if not args.dry_run:
+                exists = brain.document_exists(brain_path)
+                if exists and not args.rewrite:
+                    print("  exists, skipped", flush=True)
+                    published["exists"] += 1
+                    continue
             payload = build_day_payload(date, chat_files)
             prompt = build_chat_prompt(payload, project_pairs)
             reply = llm_complete(args.lemonade_url, args.model, SYSTEM_PROMPT, prompt)
@@ -760,22 +775,22 @@ def publish_chats(args, brain, project_pairs):
             if not isinstance(reply_items, list):
                 raise ValueError("reply is not a JSON array")
             _guess, _review, content = render_chat_doc(date, chat_files, reply_items, project_map)
+            if args.dry_run:
+                print(f"  --- dry-run preview of {brain_path} ---", flush=True)
+                print("\n".join(content.splitlines()[:24]), flush=True)
+                published["skipped_dry"] += 1
+                continue
+            summary = f"kb-backfill 聊天摘要 {date}"
+            if exists and args.rewrite:
+                outcome = brain.replace_document(brain_path, content, summary)
+            else:
+                outcome = brain.create_document(brain_path, content, summary)
+            published[outcome] = published.get(outcome, 0) + 1
+            print(f"  {outcome}", flush=True)
         except (RuntimeError, ValueError, json.JSONDecodeError, OSError) as error:
             print(f"  FAILED {date}: {error}", flush=True)
             failures.append(date)
             continue
-        if args.dry_run:
-            print(f"  --- dry-run preview of {brain_path} ---", flush=True)
-            print("\n".join(content.splitlines()[:24]), flush=True)
-            published["skipped_dry"] += 1
-            continue
-        summary = f"kb-backfill 聊天摘要 {date}"
-        if exists and args.rewrite:
-            outcome = brain.replace_document(brain_path, content, summary)
-        else:
-            outcome = brain.create_document(brain_path, content, summary)
-        published[outcome] = published.get(outcome, 0) + 1
-        print(f"  {outcome}", flush=True)
     print(f"done: {published}; failures: {len(failures)}", flush=True)
     if failures:
         print("failed days: " + ", ".join(failures), flush=True)

@@ -284,9 +284,21 @@ class IdempotencyKeyTest(unittest.TestCase):
 
 
 class BrainRequestTest(unittest.TestCase):
-    def test_request_sends_uppercase_method(self):
+    def _serve(self, handler):
         import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import HTTPServer
+
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield kb.Brain(f"http://127.0.0.1:{server.server_port}", "brn_test", insecure=True)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_request_sends_uppercase_method(self):
+        from http.server import BaseHTTPRequestHandler
 
         seen = {}
 
@@ -304,18 +316,61 @@ class BrainRequestTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            brain = kb.Brain(f"http://127.0.0.1:{server.server_port}", "brn_test", insecure=True)
+        for brain in self._serve(Handler):
             status, body = brain._request("get", "/v1/brains/brn_test/documents/lookup?path=x.md")
-        finally:
-            server.shutdown()
-            server.server_close()
         self.assertEqual(status, 200)
         self.assertEqual(body, {"ok": True})
         self.assertEqual(seen["command"], "GET", "method must reach the wire uppercase")
+
+    def test_transient_502_is_retried(self):
+        from http.server import BaseHTTPRequestHandler
+
+        calls = {"count": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls["count"] += 1
+                body = json.dumps({"ok": True}).encode()
+                if calls["count"] < 3:
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        for brain in self._serve(Handler):
+            status, body = brain._request("get", "/probe")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        self.assertEqual(calls["count"], 3)
+
+    def test_409_from_create_returns_exists(self):
+        from http.server import BaseHTTPRequestHandler
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                self.rfile.read(length)
+                body = json.dumps({"code": "DOC_ALREADY_EXISTS"}).encode()
+                self.send_response(409)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        for brain in self._serve(Handler):
+            outcome = brain.create_document("Meeting & Conversation/x.md", "c", "s")
+        self.assertEqual(outcome, "exists")
 
 
 class LoadProjectCodesTest(unittest.TestCase):
