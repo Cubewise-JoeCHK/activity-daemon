@@ -568,7 +568,7 @@ class Brain:
         request = urllib.request.Request(
             url,
             data=data,
-            method=method,
+            method=method.upper(),
             headers={
                 "Content-Type": "application/json",
                 "openknowledge-brain-id": self.brain_id,
