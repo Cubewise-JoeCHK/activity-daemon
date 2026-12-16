@@ -254,6 +254,19 @@ class RenderChatDocTest(unittest.TestCase):
         self.assertIn("needs_review: true", content)
 
 
+class SweepPatternsTest(unittest.TestCase):
+    def _sweep_hits(self, line):
+        return [name for name, pattern in kb.SWEEP_RES if pattern.search(line)]
+
+    def test_real_figure_near_keyword_is_caught(self):
+        self.assertIn("keyword-adjacent-number", self._sweep_hits("2027 年預算是 500 萬"))
+        self.assertIn("keyword-adjacent-number", self._sweep_hits("報價調整為 1200 港元"))
+
+    def test_product_token_year_mentions_are_not_hits(self):
+        self.assertEqual(self._sweep_hits("以降低學習成本與 TM1 的變更量"), [])
+        self.assertEqual(self._sweep_hits("導致 2027 年預算檔案無法產生與下載的排查討論"), [])
+
+
 class DayPayloadTest(unittest.TestCase):
     def test_budget_and_markers(self):
         with tempfile.TemporaryDirectory() as tmp:
