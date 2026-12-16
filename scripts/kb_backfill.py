@@ -583,9 +583,6 @@ class Brain:
             body_text = error.read().decode("utf-8", "replace")
             return error.code, json.loads(body_text) if body_text.strip().startswith("{") else {"raw": body_text}
 
-    def _documents_path(self, brain_path):
-        return f"/v1/brains/{self.brain_id}/documents/{urllib.parse.quote(brain_path)}"
-
     def document_exists(self, brain_path):
         status, _body = self._request(
             "get",
