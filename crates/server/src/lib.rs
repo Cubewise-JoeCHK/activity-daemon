@@ -360,11 +360,18 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             token_guard,
         ));
+    // Issue #121: the AFFiNE embed-iframe block renders the hub inside a
+    // sandboxed iframe (opaque origin), which turns every SPA fetch into a
+    // cross-origin request. The browser-facing surface therefore answers
+    // CORS; the token-guarded ingest surface stays out of it.
+    let browser = Router::new()
+        .merge(web::web_router())
+        .merge(timesheet::timesheet_router())
+        .layer(tower_http::cors::CorsLayer::permissive());
     Router::new()
         .route("/health", get(health))
         .merge(guarded)
-        .merge(web::web_router())
-        .merge(timesheet::timesheet_router())
+        .merge(browser)
         .with_state(state)
 }
 

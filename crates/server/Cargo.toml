@@ -7,6 +7,10 @@ edition.workspace = true
 [dependencies]
 activity-core = { path = "../core" }
 axum = "0.8"
+# Issue #121: the AFFiNE embed-iframe block sandboxes the hub SPA into an
+# opaque origin, so every SPA fetch (even to its own URL) is cross-origin
+# and needs CORS headers on the web + timesheet routes.
+tower-http = { version = "0.6", default-features = false, features = ["cors"] }
 refiner-timesheet = { path = "../refiner-timesheet" }
 # Same time crate (and feature set) as core: the web API needs local-timezone
 # day boundaries for "active today" and calendar day bucketing.

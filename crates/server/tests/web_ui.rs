@@ -597,3 +597,95 @@ async fn calendar_validates_the_query() {
     }
     drop(dir);
 }
+
+// -------------------------------------------------------------- CORS (#121)
+
+fn request_with_origin(method: &str, uri: &str, origin: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("origin", origin)
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type")
+        .body(Body::empty())
+        .expect("request")
+}
+
+/// The AFFiNE embed-iframe block loads the hub inside a sandboxed iframe
+/// (opaque origin), which turns every SPA fetch into a cross-origin
+/// request (#121): browser-facing routes must answer with the permissive
+/// CORS header whatever origin embeds them.
+#[tokio::test]
+async fn browser_routes_answer_cors_for_cross_origin_requests() {
+    let (dir, state) = test_state("cors-get");
+    let app = build_router(state);
+
+    let origin = "http://workspace.joechowhk.internal";
+    for uri in [
+        "/",
+        "/assets/app.js",
+        "/api/machines",
+        "/api/calendar?from=2026-03-02&to=2026-03-02",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(request_with_origin("GET", uri, origin))
+            .await
+            .expect("oneshot");
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        let allow = res
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok())
+            .expect("allow-origin header")
+            .to_string();
+        assert_eq!(allow, "*", "{uri} must allow any embedding origin");
+    }
+    drop(dir);
+}
+
+/// JSON POSTs from the sandboxed iframe are preflighted: the CORS layer
+/// must answer OPTIONS itself, while the token-guarded ingest surface
+/// stays outside the permissive policy.
+#[tokio::test]
+async fn preflights_are_answered_and_ingest_stays_outside_cors() {
+    let (dir, state) = test_state("cors-preflight");
+    let app = build_router(state);
+
+    let origin = "http://workspace.joechowhk.internal";
+    let res = app
+        .clone()
+        .oneshot(request_with_origin(
+            "OPTIONS",
+            "/api/timesheet/questions/q1/answer",
+            origin,
+        ))
+        .await
+        .expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK, "preflight must pass");
+    let headers = res.headers().clone();
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    let methods = headers
+        .get("access-control-allow-methods")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        methods == "*" || methods.contains("POST"),
+        "allow-methods must cover POST: {methods}"
+    );
+
+    let res = app
+        .oneshot(request_with_origin("GET", "/ingest/events", origin))
+        .await
+        .expect("oneshot");
+    assert!(
+        res.headers().get("access-control-allow-origin").is_none(),
+        "ingest stays outside the CORS surface"
+    );
+    drop(dir);
+}

@@ -114,6 +114,23 @@
     return res.json();
   }
 
+  // localStorage throws inside the AFFiNE embed-iframe sandbox (#121);
+  // preferences then just stop persisting instead of crashing the page.
+  function getPref(name) {
+    try {
+      return localStorage.getItem(name);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function setPref(name, value) {
+    try {
+      if (value === null) localStorage.removeItem(name);
+      else localStorage.setItem(name, value);
+    } catch (err) { }
+  }
+
   function showError(msg) {
     const el = $("#error-banner");
     el.textContent = "Cannot reach the hub API" + (msg ? ": " + msg : "");
@@ -1099,8 +1116,8 @@
 
   const dp = {
     day: null, model: null, phase: "loading", req: 0, loadError: null,
-    device: localStorage.getItem("dp-device") || null, devices: [],
-    monitor: localStorage.getItem("dp-monitor") || null, monitors: [],
+    device: getPref("dp-device") || null, devices: [],
+    monitor: getPref("dp-monitor") || null, monitors: [],
     zoom: { scale: 1, tx: 0, ty: 0, drag: null },
     slot: 0, playing: false, speed: 1, selected: null, saving: false,
     cache: new Map(), queue: [], loadingCount: 0, shown: -1, shownImg: null, hasImage: false, hole: 0, metaKey: null,
@@ -2132,7 +2149,7 @@
     const list = Array.isArray(payload.devices) ? payload.devices : [];
     dp.devices = list.map((d) => d.device);
     dp.device = payload.device || null;
-    if (dp.device) localStorage.setItem("dp-device", dp.device);
+    setPref("dp-device", dp.device);
     if (e.device) {
       if (!list.length) {
         e.device.hidden = true;
@@ -2154,7 +2171,7 @@
     const screens = Array.isArray(payload.monitors) ? payload.monitors : [];
     dp.monitors = screens.map((m) => m.monitor);
     dp.monitor = payload.monitor || null;
-    if (dp.monitor) localStorage.setItem("dp-monitor", dp.monitor);
+    setPref("dp-monitor", dp.monitor);
     if (e.screen) {
       if (screens.length < 2) {
         e.screen.hidden = true;
@@ -2335,7 +2352,7 @@
       // drop it once and fall back to the dominant monitor (#118).
       if (err.status === 400 && dp.monitor && !quiet) {
         dp.monitor = null;
-        localStorage.removeItem("dp-monitor");
+        setPref("dp-monitor", null);
         refreshDayPlayer({ quiet: false });
         return;
       }
@@ -2418,12 +2435,11 @@
     e.date.addEventListener("change", () => selectTsDay(e.date.value));
     e.device.addEventListener("change", () => {
       dp.device = e.device.value || null;
-      if (dp.device) localStorage.setItem("dp-device", dp.device);
-      else localStorage.removeItem("dp-device");
+      setPref("dp-device", dp.device);
       // Monitors belong to the machine: drop the picked screen so the
       // server falls back to the new device's dominant one (#118).
       dp.monitor = null;
-      localStorage.removeItem("dp-monitor");
+      setPref("dp-monitor", null);
       dp.cache.clear();
       dp.selected = null;
       dp.evidenceFor = null;
@@ -2431,8 +2447,7 @@
     });
     e.screen.addEventListener("change", () => {
       dp.monitor = e.screen.value || null;
-      if (dp.monitor) localStorage.setItem("dp-monitor", dp.monitor);
-      else localStorage.removeItem("dp-monitor");
+      setPref("dp-monitor", dp.monitor);
       dp.cache.clear();
       refreshDayPlayer();
     });
