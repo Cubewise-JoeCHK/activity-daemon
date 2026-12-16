@@ -140,8 +140,13 @@ container.
 Owner UI steps (final acceptance check): sign in → workspace Settings →
 Integrations → AI BYOK → add a provider of type **OpenAI** → endpoint
 `http://172.25.160.1:11434/v1` → model id `Qwen4-35B-A3B-GGUF` → API key:
-any placeholder (Lemonade does not validate keys) → save, then run one AI
-edit action in the editor. The settings UI probes the endpoint on save.
+any non-blank placeholder (Lemonade does not validate keys — but see the
+regression section below: blank/whitespace keys 500) → save, then run one
+AI edit action in the editor. Capability choice matters: Connect runs a
+probe and blocks until every declared check verifies — against this
+Lemonade build `chat` and `tool_calling` (Actions) verify, `structured`
+fails with `invalid_response`, so leave "Structured output" OFF for this
+model (vision/transcript declare no probe checks and are harmless).
 
 Caveats:
 
