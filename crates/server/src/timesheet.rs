@@ -236,8 +236,9 @@ fn select_titler(cfg: &TimesheetConfig) -> DayTitler {
 /// Hub-local instants bounding the owner's local day (inclusive both ends;
 /// the compiler re-filters rows by their own UTC offset, so an event
 /// exactly at the next local midnight cannot leak through as the wrong
-/// day).
-fn local_day_bounds(day: NaiveDate) -> Result<(String, String), CoreError> {
+/// day). Shared with the secretary bundle read (issue #128), which scopes
+/// its day the same way.
+pub(crate) fn local_day_bounds(day: NaiveDate) -> Result<(String, String), CoreError> {
     let midnight = |d: NaiveDate| {
         Local
             .from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("midnight is valid"))
@@ -254,8 +255,9 @@ fn local_day_bounds(day: NaiveDate) -> Result<(String, String), CoreError> {
 }
 
 /// A draft row belongs to `day` when its own UTC offset says so (the
-/// device's local date of `ts_start`).
-fn row_in_day(row: &activity_core::EventRow, day: NaiveDate) -> bool {
+/// device's local date of `ts_start`). Shared with the secretary bundle
+/// read (issue #128), which matches its rows the same way.
+pub(crate) fn row_in_day(row: &activity_core::EventRow, day: NaiveDate) -> bool {
     chrono::DateTime::parse_from_rfc3339(&row.ts_start)
         .map(|ts| ts.date_naive() == day)
         .unwrap_or(false)
