@@ -1,0 +1,15 @@
+[Container]
+Image=localhost/activity-server:v0.3.4
+PublishPort=8080:8080
+# devbox-shared (#121, 2026-12-16): lets devbox-caddy reach the hub by
+# container name for the hub.joechowhk.internal vhost.
+Network=devbox-shared.network
+Environment=TZ=Asia/Hong_Kong
+Volume=%h/activity-server-data:/data
+Volume=/var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro
+EnvironmentFile=%h/.config/containers/systemd/activity-server.env
+[Service]
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=default.target
