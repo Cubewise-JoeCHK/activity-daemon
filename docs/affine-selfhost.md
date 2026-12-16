@@ -157,6 +157,49 @@ Caveats:
 - **Known limitation, out of scope** — workspace indexing / semantic search
   stays Gemini-bound; BYOK here covers the editing AI actions only.
 
+### Regression 2026-12-16: "Connection failed" / `credential is required`
+
+Owner hit `Connection failed` on BOTH "Test connection" and "Connect";
+server logs: repeated GraphQL `internal_server_error: Error: credential is
+required`. Root cause (verified by live repro on the running stack):
+
+- The 0.27.4 runtime throws a bare 500 — not a 400 — when the API key
+  arriving in the GraphQL input is blank. An **empty or whitespace-only**
+  key (`""`, `"   "`) in `probeWorkspaceByokDraft` /
+  `createWorkspaceByokProfile` reproduces `Error: credential is required`
+  exactly; a `null` key on a fresh draft gives the sibling 500
+  `draft probe requires either credential or stored profile revision`; an
+  **unreadable stored credential** gives `credential_unavailable`. Any
+  non-empty string works (probe `verified`, create persists, stored probe
+  decrypts) — Lemonade ignores the key value.
+- UI wiring (from the frontend bundle): the Connect button runs the draft
+  probe FIRST and only saves if it passes, so one failing probe fails both
+  buttons identically. The dialog's enable-flag tests the key field
+  UNTRIMMED (`!!$`), so a whitespace key passes the UI and dies server-side;
+  the API-key state is also reset to empty on dialog open. Net: make sure
+  the API key field really contains a non-blank placeholder before clicking.
+- Upstream gap (0.27.4, not fixable server-side here): blank keys should be
+  a 400 user-input error; instead they surface as 500 + generic UI failure.
+
+Server config: `crypto.privateKey` is REQUIRED for persistent BYOK (the
+runtime encrypts workspace API keys into `ai_workspace_byok_configs.
+encrypted_api_key`, envelope `byok:v1:…`; its own error strings say
+"stable crypto.privateKey is required for/when persistent BYOK"). Applied
+2026-12-16: stable EC P-256 PKCS#8 PEM generated with AFFiNE's own fallback
+generator (`generateKeyPairSync("ec",{namedCurve:"prime256v1"})`), written
+into `/opt/affine/config/config.json` under `"crypto"`; stack restarted;
+stored-profile probe re-verified green afterwards. It lives in the config
+file (NOT `AFFINE_PRIVATE_KEY` env) because the node CryptoHelper parses the
+value as PEM — a systemd EnvironmentFile cannot carry the newlines. Anything
+encrypted under the previous empty-config derivation breaks on the switch
+(verified: old row turned `credential_unavailable`) — delete and re-add
+profiles after changing the key. The repo mirror
+`docs/affine-applied/config.json` carries a PLACEHOLDER PEM; the real key
+exists only on the box (never commit it). Worktree test flow for repro:
+mint a short-lived admin session row (user_sessions needs a UUID
+`session_id` — the cookie parser validates it as a UUID), call the
+`probeWorkspaceByokDraft` GraphQL mutation, then remove the debug rows.
+
 ## Day-2 operations
 
 Start/stop the whole stack (target pattern, like airflow3):
