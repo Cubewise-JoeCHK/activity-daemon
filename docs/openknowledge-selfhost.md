@@ -59,7 +59,7 @@ deployment).
 
 ## The app is local-first — how the vhost reaches it
 
-Four deliberate defenses in the product had to be routed around for the
+Five deliberate defenses in the product had to be routed around for the
 vhost exposure the issue mandates (all verified live):
 
 1. **Loopback bind** — the server binds `127.0.0.1` only
@@ -91,6 +91,20 @@ vhost exposure the issue mandates (all verified live):
    are same-origin, so CORS never blocks them (the app emits no
    Access-Control-Allow-Origin on admitted requests — verified live;
    Referer is not consulted by the gate — verified live).
+5. **Self-derived collabUrl** (#129 regression 3) — the app's
+   `/api/config` builds `collabUrl` from the request it sees, and through
+   the loopback-Host rewrite that answer is `ws://localhost:3312/collab`
+   — an address reachable only on the SERVER's loopback. The browser
+   obeys it, the collab WebSocket dies `ERR_CONNECTION_REFUSED` (close
+   1006) and the UI reports "This brain's server stopped". No header
+   rewrite can fix this one: the app is plain http behind the edge and
+   can never emit `wss` itself. Route: caddy answers `/api/config`
+   itself (the `handle` block in the ok vhost) with a static JSON
+   override whose `collabUrl` is the page-origin
+   `wss://ok.joechowhk.internal/collab`; every other field mirrors the
+   live upstream shape (2026-12-17 snapshot). Provisioning steps and the
+   re-provision-after-app-upgrades caveat are in the collabUrl regression
+   fix below.
 
 Net effect: once a request reaches the app it is treated as machine-local
 and fully trusted. The ONLY access control for the whole brain is the
@@ -129,6 +143,14 @@ one, so the http leg must redirect, not answer.
   posture (tailnet/WARP + dnsmasq wildcard) remains the sole network
   gate**, consistent with the no-auth caveat above. Nothing about the
   direct container-to-container MCP path changes.
+- **Security note (collabUrl override, #129 regression 3)**: with the
+  `/api/config` override in place the browser-edit flow is now FULLY
+  admitted through caddy — TLS termination, Origin strip, and the
+  page-origin collabUrl override — so the app sees vhost traffic
+  exactly like machine-local traffic. Nothing changes about exposure:
+  **the `.internal` DNS posture (tailnet/WARP + dnsmasq wildcard)
+  remains the sole network gate**, consistent with the no-auth caveat
+  above; the direct container-to-container MCP path is untouched.
 - **Owner browser note (TLS)**: the cert is issued by the devbox Caddy
   internal CA, so the FIRST visit warns until the Caddy root CA is trusted.
   Trusting the CA is the OWNER's decision (PM will offer the install);
@@ -353,3 +375,53 @@ they belong to.
   `thr_072j5ye6gv91n9m76zpd30q4q2` created + listed; TLS legs unchanged
   (https 200 / http 308); hub http+https 200, git http 200; caddy +
   cloudflared active, no wedge.
+
+### collabUrl regression fix (2026-12-17, live; #129 follow-up 3)
+
+- Symptom (owner): third "This brain's server stopped" regression. The
+  server was healthy throughout — the collab WebSocket was the failure:
+  the browser got `ERR_CONNECTION_REFUSED` and the socket closed 1006.
+- Root cause confirmed live: `/api/config` derives `collabUrl` from the
+  request Host — `localhost:3312` after the loopback-Host rewrite — so
+  the app answered `ws://localhost:3312/collab`, an address only
+  reachable on the server's own loopback. The browser obeyed it and
+  could not connect (defense 5 above). Header surgery cannot fix this:
+  the app is plain http behind the edge and can never emit `wss`
+  itself.
+- Fix: the ok vhost block gained a `handle /api/config` block — caddy
+  serves this one endpoint itself from a static JSON provisioned into
+  the caddy data volume
+  (`devbox-caddy-data:/data/static/ok-api-config.json`; mirror:
+  docs/ok-applied/ok-api-config.json). `collabUrl` is the page-origin
+  `wss://ok.joechowhk.internal/collab`; every other field mirrors the
+  live upstream response (2026-12-17 snapshot). Inline `respond` bodies
+  are unusable here — Caddyfile placeholder expansion eats the JSON
+  braces — hence the static file. The `handle` block takes `/api/config`
+  out of the `reverse_proxy` path; every other route still goes upstream
+  with the header surgery unchanged.
+- Provisioning / re-provisioning: the override JSON lives in the caddy
+  data volume and survives caddy restarts, but an APP upgrade can change
+  the upstream `/api/config` shape and leave the static override stale —
+  re-run the diff below after app upgrades.
+  1. Diff against the live upstream: comment out the `handle
+     /api/config` block in the ok vhost, reload caddy (the documented
+     cloudflared-coupled sequence in docs/affine-selfhost.md),
+     `curl -sk https://ok.joechowhk.internal/api/config`, diff the
+     output against docs/ok-applied/ok-api-config.json, restore the
+     block, reload again.
+  2. If the shape changed: update docs/ok-applied/ok-api-config.json to
+     match (keeping `collabUrl` at the page-origin wss value), provision
+     it into the volume
+     (`podman cp docs/ok-applied/ok-api-config.json
+     devbox-caddy:/data/static/ok-api-config.json`), keep it
+     world-readable (the live file is 0755).
+  3. Verify: `curl -sk https://ok.joechowhk.internal/api/config`
+     returns the override with
+     `"collabUrl": "wss://ok.joechowhk.internal/collab"`.
+- Verification record (PM-verified 2026-12-17, live):
+  - `/api/config` through the vhost serves the override JSON with the
+    page-origin wss collabUrl — byte-identical to the
+    docs/ok-applied/ok-api-config.json mirror.
+  - The collab WebSocket itself is proven through this vhost: upgrade
+    handshake accepted and the connection stable for 35s with Origin
+    stripped (defense 4's no-Origin admission carries this path too).

@@ -1,0 +1,18 @@
+{
+  "collabUrl": "wss://ok.joechowhk.internal/collab",
+  "previewUrl": null,
+  "port": 3312,
+  "singleFile": false,
+  "runtimeProfile": "store-backed",
+  "searchProvider": "sqlite-fts5",
+  "commentsProvider": "sqlite-comments-v1",
+  "projectId": "brn_01m9zdf1gffjvbc29t172w04j3",
+  "suspendHiddenCollaboration": true,
+  "serverSkillMoves": true,
+  "localIdentity": {
+    "id": "local-024b78f8-f493-4c65-b6a2-b2893e628743",
+    "displayName": "Local User",
+    "displayEmail": "local-024b78f8@openknowledge.local",
+    "source": "synthesized"
+  }
+}
