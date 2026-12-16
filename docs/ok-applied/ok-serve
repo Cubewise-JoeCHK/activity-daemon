@@ -1,0 +1,8 @@
+#!/bin/sh
+# The OK server binds 127.0.0.1 by design (local-first, no host override —
+# .openknowledge/config.yml states it). socat exposes the same service on
+# 0.0.0.0:3312 inside the container netns so the caddy vhost upstream
+# (openknowledge:3312) and cross-container MCP clients can reach it; the
+# app itself keeps its loopback posture.
+socat TCP-LISTEN:3312,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:3311 &
+exec openknowledge start --no-open-browser --idle-shutdown off -p 3311

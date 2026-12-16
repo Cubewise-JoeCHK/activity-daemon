@@ -1,0 +1,28 @@
+{
+  "status": 200,
+  "sessionId": "<redacted>",
+  "body": [
+    {
+      "result": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {
+          "tools": {
+            "listChanged": false
+          },
+          "resources": {
+            "listChanged": false
+          },
+          "extensions": {
+            "io.modelcontextprotocol/skills": {}
+          }
+        },
+        "serverInfo": {
+          "name": "openknowledge",
+          "version": "0.0.0"
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 1
+    }
+  ]
+}

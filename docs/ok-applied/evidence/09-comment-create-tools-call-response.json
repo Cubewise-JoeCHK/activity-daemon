@@ -1,0 +1,63 @@
+{
+  "status": 200,
+  "sessionId": null,
+  "body": [
+    {
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"id\":\"thr_7dz8m2xxcd8yn9zwfxg5cbtyw1\",\"brainId\":\"brn_01m9zdf1gffjvbc29t172w04j3\",\"documentId\":\"doc_01m9zeknm9fq4bch8rd6qzzbe5\",\"path\":\"research/ks2-canary.md\",\"target\":{\"kind\":\"document\"},\"visibility\":\"shared\",\"createdBy\":{\"userId\":\"local-024b78f8-f493-4c65-b6a2-b2893e628743\",\"name\":\"Local User\",\"image\":null,\"email\":\"local-024b78f8@openknowledge.local\"},\"actor\":{\"name\":\"ks-mcp-verify\"},\"status\":\"open\",\"createdAt\":\"2026-12-16T12:53:04.184Z\",\"updatedAt\":null,\"messages\":[{\"id\":\"cmt_7dz8m2xxcd8yn9zwfxg5cbtyw1\",\"brainId\":\"brn_01m9zdf1gffjvbc29t172w04j3\",\"documentId\":\"doc_01m9zeknm9fq4bch8rd6qzzbe5\",\"threadId\":\"thr_7dz8m2xxcd8yn9zwfxg5cbtyw1\",\"createdBy\":{\"userId\":\"local-024b78f8-f493-4c65-b6a2-b2893e628743\",\"name\":\"Local User\",\"image\":null,\"email\":\"local-024b78f8@openknowledge.local\"},\"actor\":{\"name\":\"ks-mcp-verify\"},\"body\":\"KS-2 verification thread (question carrier): this page was created, updated and commented over MCP from another devbox-shared container. Safe to archive after acceptance.\",\"resolvedDocuments\":[],\"resolvedMentions\":[],\"createdAt\":\"2026-12-16T12:53:04.184Z\",\"updatedAt\":null}],\"passage\":null}"
+          }
+        ],
+        "structuredContent": {
+          "id": "thr_7dz8m2xxcd8yn9zwfxg5cbtyw1",
+          "brainId": "brn_01m9zdf1gffjvbc29t172w04j3",
+          "documentId": "doc_01m9zeknm9fq4bch8rd6qzzbe5",
+          "path": "research/ks2-canary.md",
+          "target": {
+            "kind": "document"
+          },
+          "visibility": "shared",
+          "createdBy": {
+            "userId": "local-024b78f8-f493-4c65-b6a2-b2893e628743",
+            "name": "Local User",
+            "image": null,
+            "email": "local-024b78f8@openknowledge.local"
+          },
+          "actor": {
+            "name": "ks-mcp-verify"
+          },
+          "status": "open",
+          "createdAt": "2026-12-16T12:53:04.184Z",
+          "updatedAt": null,
+          "messages": [
+            {
+              "id": "cmt_7dz8m2xxcd8yn9zwfxg5cbtyw1",
+              "brainId": "brn_01m9zdf1gffjvbc29t172w04j3",
+              "documentId": "doc_01m9zeknm9fq4bch8rd6qzzbe5",
+              "threadId": "thr_7dz8m2xxcd8yn9zwfxg5cbtyw1",
+              "createdBy": {
+                "userId": "local-024b78f8-f493-4c65-b6a2-b2893e628743",
+                "name": "Local User",
+                "image": null,
+                "email": "local-024b78f8@openknowledge.local"
+              },
+              "actor": {
+                "name": "ks-mcp-verify"
+              },
+              "body": "KS-2 verification thread (question carrier): this page was created, updated and commented over MCP from another devbox-shared container. Safe to archive after acceptance.",
+              "resolvedDocuments": [],
+              "resolvedMentions": [],
+              "createdAt": "2026-12-16T12:53:04.184Z",
+              "updatedAt": null
+            }
+          ],
+          "passage": null
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 7
+    }
+  ]
+}
