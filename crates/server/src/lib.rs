@@ -84,6 +84,10 @@
 //!   #106): frames (sampled, from disk), meetings, AFK spans, per-app
 //!   window spans and the day's questions over the 04:00-to-next-day-04:00
 //!   window; empty day = 200 with empty arrays.
+//! - `GET  /api/secretary/bundle/{day}` - the Knowledge Secretary daily
+//!   semantic bundle (issue #128): the day's frame analyses, window
+//!   sessions and meeting transcripts (texts from `media/transcripts/`)
+//!   in one read-only JSON document over the hub-local calendar day.
 //!
 //! All `/api/timesheet` endpoints follow the open `/api` precedent
 //! (issue #44): the hub is single-owner and tailnet-only, so owner-facing
@@ -144,6 +148,7 @@
 
 pub mod minio;
 pub mod retention;
+pub mod secretary;
 pub mod timesheet;
 pub mod web;
 pub mod whois;
@@ -365,6 +370,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(guarded)
         .merge(web::web_router())
         .merge(timesheet::timesheet_router())
+        .merge(secretary::secretary_router())
         .with_state(state)
 }
 
