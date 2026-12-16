@@ -1,0 +1,26 @@
+# OpenCode completion through Lemonade, inside the live openknowledge container
+# (post-swap; quadlet env kill-switches + podman add-host DNS blocks in effect)
+# date: 2026-12-17 01:59 HKT; image localhost/openknowledge:1.0.0-beta.0 (rebuilt with opencode-ai@1.19.6)
+# command: podman exec -w /tmp openknowledge bash -c 'opencode run "..."'
+$ opencode --version
+1.19.6
+$ opencode run "What is 17 multiplied by 4? Answer with just the number."
+[0m
+> build · Qwen4-35B-A3B-GGUF
+[0m
+68
+$ cat /etc/hosts (DNS blocks from podman add-host)
+0.0.0.0	opencode.ai
+0.0.0.0	api.opencode.ai
+0.0.0.0	models.dev
+0.0.0.0	registry.npmjs.org
+0.0.0.0	npmjs.org
+0.0.0.0	sentry.io
+0.0.0.0	api.iconify.design
+$ env | grep OPENCODE_
+OPENCODE_DISABLE_AUTOUPDATE=1
+OPENCODE_DISABLE_CHANNEL_DB=1
+OPENCODE_DISABLE_DEFAULT_PLUGINS=1
+OPENCODE_DISABLE_EXTERNAL_SKILLS=1
+OPENCODE_DISABLE_LSP_DOWNLOAD=1
+OPENCODE_DISABLE_MODELS_FETCH=1

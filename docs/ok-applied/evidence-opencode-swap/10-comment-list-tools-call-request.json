@@ -1,0 +1,14 @@
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "tools/call",
+  "params": {
+    "name": "comments",
+    "arguments": {
+      "op": {
+        "kind": "list",
+        "path": "research/ks2-canary.md"
+      }
+    }
+  }
+}

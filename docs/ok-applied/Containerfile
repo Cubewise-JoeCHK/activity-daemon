@@ -7,7 +7,18 @@
 # alpine/musl would fall back to a source build toolchain. socat is the
 # loopback-exposure forwarder (see ok-serve); git for the brain-folder
 # versioning flow the editor drives.
+# Issue #140 adds the OpenCode CLI: the wiki in-app chat panel drives CLI
+# agents over ACP, and opencode is the only open-source, key-free candidate.
+# Its config (COPYed below) points it at the local Lemonade endpoint only;
+# its phone-home paths are disabled via quadlet env vars and podman
+# add-host DNS blocks (see openknowledge.container) — LAN-only posture
+# (#27 lesson).
+# V1 note: opencode-ai 1.19.6 is a V1 engine — provider config must use the
+# V1 shape ("provider" + "npm" + "options"), the V2 "providers" key is
+# silently omitted (verified live: config compatibility diagnostic).
 FROM docker.io/library/node:24-slim
 RUN apt-get update && apt-get install -y --no-install-recommends socat git && rm -rf /var/lib/apt/lists/*
 RUN npm install -g --omit=dev @inkeep/openknowledge@1.0.0-beta.0
+RUN npm install -g --omit=dev opencode-ai@1.19.6
 COPY ok-serve /usr/local/bin/ok-serve
+COPY opencode.json /root/.config/opencode/opencode.json

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "lemonade/Qwen4-35B-A3B-GGUF",
+  "share": "disabled",
+  "provider": {
+    "lemonade": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Lemonade (local)",
+      "options": {
+        "baseURL": "http://172.25.160.1:11434/v1"
+      },
+      "models": {
+        "Qwen4-35B-A3B-GGUF": { "name": "Qwen4-35B-A3B-GGUF (Lemonade local)" }
+      }
+    }
+  }
+}

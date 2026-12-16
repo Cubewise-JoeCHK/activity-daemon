@@ -157,6 +157,75 @@ one, so the http leg must redirect, not answer.
   clicking through the warning also restores full functionality — either
   way the page loads in a secure context and `crypto.randomUUID` works.
 
+## In-app chat agent (OpenCode, #140)
+
+The wiki's in-app chat panel drives CLI agents over ACP: the app scans for
+`claude, codex, cursor, gemini, opencode, pi` (acp-harness) and offers the
+ones it finds; with none present the panel shows "No agents enabled".
+opencode is the only candidate that fits the LAN-only posture —
+open-source, key-free, configurable against an OpenAI-compatible endpoint.
+Installed in the image since #140 (2026-12-17):
+
+- **Binary**: `npm install -g --omit=dev opencode-ai@1.19.6` in the
+  Containerfile (version pinned; the platform binary rides in the
+  package's optionalDependencies). It lands on `/usr/local/bin` — on the
+  app's non-login PATH, which is what the acp-harness direct probe checks
+  FIRST; only when that probe misses does it fall back to a login-shell
+  PATH capture (which cannot succeed in a container — that is the
+  `login-shell PATH capture failed; harness absence unverified` WARN seen
+  for the five absent CLIs).
+- **Provider config**: `/opt/openknowledge/opencode.json` (COPYed to
+  `/root/.config/opencode/opencode.json` in the image) — provider
+  `lemonade` → `http://172.25.160.1:11434/v1`, model
+  `Qwen4-35B-A3B-GGUF` (the same endpoint as the secretary), `share:
+  "disabled"`, default model pinned.
+- **Phone-home kill-switches** (quadlet `Environment=` lines; the app's
+  mergedEnv() passes container env to the spawned agent process):
+  `OPENCODE_DISABLE_AUTOUPDATE`, `OPENCODE_DISABLE_MODELS_FETCH`
+  (models.dev sync), `OPENCODE_DISABLE_DEFAULT_PLUGINS`,
+  `OPENCODE_DISABLE_LSP_DOWNLOAD`, `OPENCODE_DISABLE_EXTERNAL_SKILLS`,
+  `OPENCODE_DISABLE_CHANNEL_DB` — flag names verified against the 1.19.6
+  binary strings.
+- **Defence in depth**: podman `--add-host` blocks (`PodmanArgs=` in the
+  quadlet) pin `opencode.ai`, `api.opencode.ai`, `models.dev`,
+  `registry.npmjs.org`, `npmjs.org`, `sentry.io`, `api.iconify.design` to
+  0.0.0.0 in the container's `/etc/hosts` — podman manages that file at
+  runtime, so image-baked entries would be shadowed; `--add-host`
+  survives runtime management. Zero-external verified live: a completion
+  succeeds with every blocked domain resolving to 0.0.0.0 and the only
+  reachable endpoint being Lemonade
+  (`docs/ok-applied/evidence-opencode-swap/`).
+
+Gotchas recorded so nobody relearns them:
+
+- **V1 config format**: opencode-ai 1.19.6 is a V1 engine. The provider
+  block must be the V1 shape — `"provider"` (singular) + `"npm"` +
+  `"options"`. The V2 `"providers"` key from the current opencode.ai docs
+  is silently OMITTED on V1 (log line: `configuration compatibility
+  diagnostic … "Omitted native setting that cannot be represented in
+  V1"`) and the provider vanishes — `Provider not found: lemonade`.
+- **Quadlet keys on podman 4.9 (Ubuntu 24.04)**: `Env=` and `AddHost=`
+  are NOT supported — the quadlet generator ABORTS the whole unit
+  (journal: `unsupported key 'Env' in group 'Container'`), systemd keeps
+  serving a `not-found` unit while the old container runs on WITHOUT a
+  restart policy. Use `Environment=` and `PodmanArgs=--add-host=…`, and
+  after editing any quadlet on this box verify with a manual generator
+  run BEFORE `daemon-reload`:
+  `/usr/lib/systemd/user-generators/podman-user-generator /tmp/out /tmp/out /etc`.
+- **Dynamic gateway IP**: `172.25.160.1` is the WSL gateway to the
+  Windows host and it has changed before — same caveat as the
+  secretary's Lemonade endpoint (docs/knowledge-secretary.md BYOK /
+  Lemonade sections; both consumers break together, fix both). If the
+  chat stops answering after a WSL/Windows network change: get the new
+  gateway (`ip route | grep default` in WSL), update `baseURL` in
+  `/opt/openknowledge/opencode.json`, rebuild
+  (`cd /opt/openknowledge && podman build -t localhost/openknowledge:1.0.0-beta.0 .`),
+  restart the unit.
+- **Chat agent reach**: the spawned agent runs as root in the container
+  with cwd `/brain` — its bash/edit tools operate on the brain folder,
+  i.e. the same trust level as the editor UI (the no-auth caveat above
+  applies unchanged).
+
 ## Day-2 operations
 
 ```bash
@@ -425,3 +494,45 @@ they belong to.
   - The collab WebSocket itself is proven through this vhost: upgrade
     handshake accepted and the connection stable for 35s with Origin
     stripped (defense 4's no-Origin admission carries this path too).
+
+### OpenCode chat agent (2026-12-17, live; #140)
+
+- Image rebuilt with `opencode-ai@1.19.6` + the provider config; quadlet
+  gained six `Environment=` kill-switches and seven `--add-host` DNS
+  blocks. Container recreated (`systemctl --user restart`): healthy again
+  in ~35s. First swap attempt hit the podman-4.9 quadlet-key gotcha above
+  (`Env=` unsupported, generator aborted the unit while the old container
+  kept running without a restart policy); fixed with
+  `Environment=`/`PodmanArgs=` and a manual generator run before
+  `daemon-reload` — the documented procedure now.
+- Brain survived the swap: knowledge/ pages unmodified (git status clean
+  for knowledge/), owner-created untracked dirs (`.agents/`, `Project/`)
+  intact. The git deltas visible around the swap (3 ks3-* canary
+  deletions, the Project/ move) are pre-swap owner activity — journal
+  timestamps 01:27-01:39, swap at 01:58.
+- Harness detection: the app's direct probe (`isLaunchable` over the app
+  process PATH — the same lookup replicated live in-container) resolves
+  `opencode` at `/usr/local/bin/opencode`, so the acp-harness reports it
+  present without ever reaching the login-shell PATH capture that fails
+  in a container (the WARN the five absent CLIs still log). The WARN
+  batch therefore shrinks to claude/codex/cursor/gemini/pi.
+- OpenCode completion through Lemonade, inside the LIVE container (env
+  kill-switches + DNS blocks in effect): "What is 17 multiplied by 4?"
+  answered "68"; the streamed call logs `providerID=lemonade
+  modelID=Qwen4-35B-A3B-GGUF`. Evidence:
+  `docs/ok-applied/evidence-opencode-swap/opencode-completion.txt`.
+- Zero-external verified: the completion succeeds with opencode.ai,
+  models.dev, npmjs, sentry, iconify all resolving to 0.0.0.0 in the
+  container and no egress other than the Lemonade endpoint; no runtime
+  npm fetch (the provider SDK resolves from the binary bundle; no
+  data-dir package install observed).
+- Regression sweep after the swap (evidence:
+  `docs/ok-applied/evidence-opencode-swap/post-swap-sweep.txt`): MCP
+  verifier full `write` run green (10/10 steps HTTP 200, canary create +
+  readback + update + comment thread, evidence JSONs in the same dir);
+  collab WS `/collab/thread` through the vhost upgrades **101** (live
+  browser traffic reconnected + synthetic probe); ok https 200 / http
+  308; hub + git 200/200 on both legs; caddy + cloudflared active, no
+  wedge.
+- Owner browser-side step (panel shows the agent and a chat turn
+  replies) remains with the owner per the issue.

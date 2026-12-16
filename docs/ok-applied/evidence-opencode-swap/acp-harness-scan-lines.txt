@@ -1,0 +1,20 @@
+# acp-harness scan lines after the #140 swap (opencode installed)
+# captured 2026-12-17 02:08 HKT; scan fired 18:07:49 UTC (~9.5 min after container start,
+# matching the pre-swap cadence: first scan ~4-9 min after boot when the UI panel polls).
+#
+# BEFORE the swap (pre-swap container logs): 6 WARN lines per scan —
+#   cli: claude, codex, cursor, gemini, opencode, pi
+# AFTER the swap: 5 WARN lines — opencode has NO WARN (its direct PATH probe
+# succeeded: /usr/local/bin/opencode is on the app's non-login PATH, so
+# detectHarness returns present without ever reaching the login-shell capture
+# that fails inside a container). The 5 remaining WARNs are the genuinely
+# absent CLIs (claude, codex, cursor, gemini, pi).
+#
+# Raw scan lines (cli attributes):
+#
+# WARN count per scan: 5 (was 6 pre-swap) — the missing CLI is opencode.
+    cli: "claude"
+    cli: "cursor"
+    cli: "gemini"
+    cli: "codex"
+    cli: "pi"

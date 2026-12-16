@@ -1,0 +1,29 @@
+# Post-swap regression sweep (issue #140, 2026-12-17 ~02:03 HKT)
+# container openknowledge recreated with opencode image; brain on bind mounts
+
+## container
+openknowledge Up 2 minutes (healthy) localhost/openknowledge:1.0.0-beta.0
+
+## brain intact: knowledge pages
+AFFINE-integration.md
+MIXUE-A660.md
+SLIM_CCD-TM1.md
+待答問題.md
+
+## ok vhost https (expect 200)
+HTTP/2 200 
+## ok http leg (expect 308)
+HTTP/1.1 308 Permanent Redirect
+## hub http/https (expect 200/200)
+HTTP/1.1 200 OK
+HTTP/2 200 
+## git http/https (expect 200/200)
+HTTP/1.1 200 OK
+HTTP/2 200 
+## collab WS upgrade through vhost (expect 101)
+HTTP/1.1 101 Switching Protocols
+Alt-Svc: h3=":443"; ma=2592000
+Connection: Upgrade
+## ingress containers
+devbox-caddy Up 40 minutes
+devbox-cloudflared Up 40 minutes
