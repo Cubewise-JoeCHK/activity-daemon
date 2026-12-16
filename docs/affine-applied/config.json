@@ -5,6 +5,11 @@
     "externalUrl": "http://workspace.joechowhk.internal"
   },
   "copilot": {
-    "enabled": false
+    "enabled": true,
+    "byok": {
+      "enabled": true,
+      "allowCustomEndpoint": true,
+      "allowPrivateEndpoint": true
+    }
   }
 }

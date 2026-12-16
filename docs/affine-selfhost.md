@@ -53,12 +53,109 @@ The predeploy is idempotent and runs on every boot.
 - `AFFINE_BACKEND_RUNTIME_CONFIG_PATH=/root/.affine/config/config.json` and
   `DEPLOYMENT_TYPE=selfhosted` in `affine.env` (the Rust runtime ignores the
   default config path; see toeverything/AFFiNE discussion #15553).
-- `copilot.enabled: false` this stage.
+- `copilot.enabled` flipped to true in issue #125 — see the AI (copilot BYOK)
+  section below.
 - `AFFINE_INDEXER_ENABLED=false` per the official compose (lexical search
   would need a separate Manticore container — future stage).
 - `POSTGRES_HOST_AUTH_METHOD=trust` from the official compose was
   deliberately dropped: password auth via `affine-postgres.env`, DB reachable
   only on the internal network.
+
+## AI (copilot BYOK) — issue #125, applied 2026-12-16
+
+Copilot BYOK (workspace admins bring their own AI endpoint) runs editing AI
+actions (改寫、續寫、摘要、chat) against the local Lemonade Server instead of
+cloud keys. Lemonade is OpenAI-compatible and lives on the Windows host, so
+from WSL it is only reachable via the WSL NAT gateway IP:
+`http://172.25.160.1:11434/v1`, model id `Qwen4-35B-A3B-GGUF`.
+
+Config fields (verified against the v0.27.4 `config.schema.json` release
+asset — field names match it exactly):
+
+```json
+"copilot": {
+  "enabled": true,
+  "byok": {
+    "enabled": true,
+    "allowCustomEndpoint": true,
+    "allowPrivateEndpoint": true
+  }
+}
+```
+
+`allowPrivateEndpoint` is what permits BYOK endpoint probes to private
+network targets (172.16.0.0/12) — without it the UI probe of the Lemonade
+endpoint is refused. `server.externalUrl` is untouched (CORS allowlist is
+built from it).
+
+Two config layers exist; keep them consistent:
+
+1. The file `/opt/affine/config/config.json` (mounted at
+   `/root/.affine/config`) — read at startup, nested-object form as above.
+2. DB overrides in the `app_configs` table — written by the CLI
+   `import-config`, which the running server applies over the file.
+
+`import-config` quirk (verified live): the import file must use the DOTTED
+descriptor keys — a nested `"byok": {...}` object fails validation with
+`Unknown config [byok]` and writes nothing (validation runs before save).
+
+```bash
+cat > /opt/affine/config/byok-import.json <<'EOF'
+{
+  "copilot": {
+    "enabled": true,
+    "byok.enabled": true,
+    "byok.allowCustomEndpoint": true,
+    "byok.allowPrivateEndpoint": true
+  }
+}
+EOF
+podman exec -e SERVER_FLAVOR=script affine node ./dist/main.js \
+  import-config /root/.affine/config/byok-import.json
+rm /opt/affine/config/byok-import.json
+# then verify the rows landed:
+podman exec affine-postgres psql -U affine -d affine \
+  -c "SELECT id, value FROM app_configs WHERE id LIKE 'copilot%';"
+```
+
+The plain `node ./dist/main.js` form is the image's own `cli` script
+(`package.json`: `cross-env SERVER_FLAVOR=script node ./dist/main.js`);
+`import-config [path]` is a listed subcommand of `--help`. Older
+`node --import ./scripts/register.js` incantations do not apply to 0.27.4.
+
+Restart after a config change is the plain stack restart (no vhost change,
+so the caddy/cloudflared dance does NOT apply):
+
+```bash
+systemctl --user restart affine.target
+```
+
+Post-restart verification (all green 2026-12-16): three containers healthy;
+`curl -s http://workspace.joechowhk.internal/graphql -H 'content-type:
+application/json' -d '{"query":"{ serverConfig { features } }"}'` lists
+`Copilot` in features (the CopilotFeatureService flips that feature from
+`copilot.enabled` at config.init); Lemonade still fetchable from inside the
+container.
+
+Owner UI steps (final acceptance check): sign in → workspace Settings →
+Integrations → AI BYOK → add a provider of type **OpenAI** → endpoint
+`http://172.25.160.1:11434/v1` → model id `Qwen4-35B-A3B-GGUF` → API key:
+any placeholder (Lemonade does not validate keys) → save, then run one AI
+edit action in the editor. The settings UI probes the endpoint on save.
+
+Caveats:
+
+- **Dynamic IP** — `172.25.160.1` is the WSL NAT gateway address of the
+  Windows host; it can change after host network changes or reboots.
+  Re-find it with `ip route show default` in WSL (gateway column) and
+  update the endpoint in AI BYOK settings to match.
+- **Usage cap** — community notes for older AFFiNE versions mention an
+  unlimited-copilot flag; 0.27.4 has no such config flag (the schema's
+  `flags` module only carries `allowGuestDemoWorkspace`) and selfhosted has
+  no payment module — no cap applies. BYOK usage is recorded as
+  quota-exempt (`countQuotaExemptByokUsage` in the server dist).
+- **Known limitation, out of scope** — workspace indexing / semantic search
+  stays Gemini-bound; BYOK here covers the editing AI actions only.
 
 ## Day-2 operations
 
