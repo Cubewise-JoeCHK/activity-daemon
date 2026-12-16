@@ -1,0 +1,38 @@
+{
+  "status": 200,
+  "sessionId": null,
+  "body": [
+    {
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"stderr\":\"\",\"exitCode\":0,\"cwd\":\"/brain\",\"enrichedPaths\":[{\"path\":\"/brain/research/ks2-canary.md\",\"version\":\"3e0d6e7a-9d86-47e1-b4c6-3ca2eb452de2.1\",\"title\":\"KS-2 MCP write-path canary\",\"frontmatter\":{},\"backlinkCount\":0,\"backlinks\":[],\"commentCount\":0}],\"wrote\":[],\"unchanged\":[],\"advisories\":[]}\n\nstdout:\n# KS-2 MCP write-path canary\n\nCreated by scripts/ok-mcp-verify.mjs from another container on\ndevbox-shared, against the self-hosted OpenKnowledge brain\n(activity-daemon issue #129).\n"
+          }
+        ],
+        "structuredContent": {
+          "stdout": "# KS-2 MCP write-path canary\n\nCreated by scripts/ok-mcp-verify.mjs from another container on\ndevbox-shared, against the self-hosted OpenKnowledge brain\n(activity-daemon issue #129).\n",
+          "stderr": "",
+          "exitCode": 0,
+          "cwd": "/brain",
+          "enrichedPaths": [
+            {
+              "path": "/brain/research/ks2-canary.md",
+              "version": "3e0d6e7a-9d86-47e1-b4c6-3ca2eb452de2.1",
+              "title": "KS-2 MCP write-path canary",
+              "frontmatter": {},
+              "backlinkCount": 0,
+              "backlinks": [],
+              "commentCount": 0
+            }
+          ],
+          "wrote": [],
+          "unchanged": [],
+          "advisories": []
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 4
+    }
+  ]
+}

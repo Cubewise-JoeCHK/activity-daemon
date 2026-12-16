@@ -1,0 +1,28 @@
+{
+  "status": 200,
+  "sessionId": "okc1.eyJuYW1lIjoia3MtbWNwLXZlcmlmeSIsInZlcnNpb24iOiIxIn0.4a1ec9e25be346589396c9fa748570c1",
+  "body": [
+    {
+      "result": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {
+          "tools": {
+            "listChanged": false
+          },
+          "resources": {
+            "listChanged": false
+          },
+          "extensions": {
+            "io.modelcontextprotocol/skills": {}
+          }
+        },
+        "serverInfo": {
+          "name": "openknowledge",
+          "version": "0.0.0"
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 1
+    }
+  ]
+}

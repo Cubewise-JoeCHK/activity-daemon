@@ -1,0 +1,43 @@
+{
+  "status": 200,
+  "sessionId": null,
+  "body": [
+    {
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"stdout\":\"\",\"stderr\":\"\",\"exitCode\":0,\"cwd\":\"/brain\",\"enrichedPaths\":[],\"wrote\":[{\"path\":\"/brain/research\",\"op\":\"mkdir\"},{\"path\":\"/brain/research/ks2-canary.md\",\"op\":\"create\",\"bytes\":182}],\"unchanged\":[],\"advisories\":[{\"brokenLinks\":[],\"path\":\"/brain/research/ks2-canary.md\"}]}"
+          }
+        ],
+        "structuredContent": {
+          "stdout": "",
+          "stderr": "",
+          "exitCode": 0,
+          "cwd": "/brain",
+          "enrichedPaths": [],
+          "wrote": [
+            {
+              "path": "/brain/research",
+              "op": "mkdir"
+            },
+            {
+              "path": "/brain/research/ks2-canary.md",
+              "op": "create",
+              "bytes": 182
+            }
+          ],
+          "unchanged": [],
+          "advisories": [
+            {
+              "brokenLinks": [],
+              "path": "/brain/research/ks2-canary.md"
+            }
+          ]
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 3
+    }
+  ]
+}
