@@ -396,7 +396,7 @@ def yaml_str(value):
 
 def meeting_doc_path(timestamp):
     year, month = timestamp[:4], timestamp[4:6]
-    stamp = f"{timestamp[0:4]}-{timestamp[4:6]}-{timestamp[6:8]}-{timestamp[9:11]}{timestamp[11:13]}"
+    stamp = f"{timestamp[0:4]}-{timestamp[4:6]}-{timestamp[6:8]}-{timestamp[9:15]}"
     return f"{BRAIN_ROOT}/meetings/{year}/{month}/{stamp}.md"
 
 

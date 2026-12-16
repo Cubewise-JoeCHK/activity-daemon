@@ -113,7 +113,13 @@ class PathsTest(unittest.TestCase):
     def test_meeting_doc_path(self):
         self.assertEqual(
             kb.meeting_doc_path("20261104T125613"),
-            "Meeting & Conversation/meetings/2026/11/2026-11-04-1256.md",
+            "Meeting & Conversation/meetings/2026/11/2026-11-04-125613.md",
+        )
+
+    def test_meeting_doc_path_distinguishes_same_minute(self):
+        self.assertNotEqual(
+            kb.meeting_doc_path("20261125T114220"),
+            kb.meeting_doc_path("20261125T114252"),
         )
 
     def test_chat_doc_path(self):
