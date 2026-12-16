@@ -265,6 +265,13 @@ async fn bundle_open_meeting_and_orphan_transcript_stay_in_the_day() {
     let meetings = bundle["meetings"].as_array().expect("meetings array");
     assert_eq!(meetings.len(), 2, "open span + orphan transcript");
 
+    // find by content, not position: the two entries sort by instant and
+    // their relative order depends on the hub's timezone (the orphan's
+    // start renders in hub-local, the span's in its own device offset)
+    let orphan = meetings
+        .iter()
+        .find(|m| m["transcript_file"] == "20261106T080000.txt")
+        .expect("orphan transcript entry");
     // the orphan's start is the slug's hub-local wall clock (the test
     // machine's offset stands in for the hub's)
     let orphan_start = chrono::Local
@@ -275,16 +282,22 @@ async fn bundle_open_meeting_and_orphan_transcript_stay_in_the_day() {
         .earliest()
         .expect("local 08:00 exists")
         .to_rfc3339();
-    assert_eq!(meetings[0]["start"], orphan_start);
-    assert_eq!(meetings[0]["end"], Value::Null);
-    assert_eq!(meetings[0]["device"], Value::Null);
-    assert_eq!(meetings[0]["data"], Value::Null);
-    assert_eq!(meetings[0]["transcript"], "[00:00:00] [mic] early");
+    assert_eq!(orphan["start"], orphan_start);
+    assert_eq!(orphan["end"], Value::Null);
+    assert_eq!(orphan["device"], Value::Null);
+    assert_eq!(orphan["data"], Value::Null);
+    assert_eq!(orphan["transcript"], "[00:00:00] [mic] early");
 
-    assert_eq!(meetings[1]["start"], "2026-11-06T15:00:00+08:00");
-    assert_eq!(meetings[1]["end"], "2026-11-06T15:00:00+08:00");
-    assert_eq!(meetings[1]["transcript"], Value::Null);
-    assert_eq!(meetings[1]["transcript_file"], Value::Null);
+    let span = meetings
+        .iter()
+        .find(|m| m["transcript_file"] == Value::Null)
+        .expect("meeting span entry");
+    assert_eq!(span["start"], "2026-11-06T15:00:00+08:00");
+    assert_eq!(span["end"], "2026-11-06T15:00:00+08:00");
+    assert_eq!(span["device"], "laptop");
+    assert_eq!(span["data"]["trigger"], "manual");
+    assert_eq!(span["transcript"], Value::Null);
+    assert_eq!(span["transcript_error"], Value::Null);
 }
 
 #[tokio::test]

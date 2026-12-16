@@ -10,7 +10,8 @@
 //!   (the playback band merges per app; this bundle must not).
 //! - `meetings`: the day's `meeting-audio` start/stop spans with each
 //!   meeting's transcript text from `media/transcripts/<YYYYMMDDTHHMMSS>.txt`
-//!   (the file name is the recording's device-local start slug), plus the
+//!   (the file name is the recording's device-local start slug, joined by
+//!   the start row's own offset - never the hub's timezone), plus the
 //!   day's transcript files that match no in-day start row (span lost or
 //!   the start fell outside the day) - a transcript never disappears from
 //!   its day's bundle.
@@ -43,7 +44,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
-use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDate, NaiveDateTime};
 use refiner_timesheet::parse_day;
 use serde_json::{json, Value};
 
@@ -244,6 +245,10 @@ fn transcript_fields(file: Option<&TranscriptFile>) -> Value {
 /// Assemble the day's meetings: paired spans first (each joined to its
 /// start-slug transcript), then the day's unmatched transcript files as
 /// span-less entries (`end`, `device`, `data` null), ascending by start.
+/// The join key is the start row's OWN wall clock (the device offset that
+/// named the transcript file, `%Y%m%dT%H%M%S` of `15:00+08:00` is
+/// `150000`) - never the hub's timezone, so the join is identical on a
+/// UTC hub and on the +08:00 hub.
 fn meeting_payloads(
     meeting_rows: &[EventRow],
     day: NaiveDate,
@@ -255,10 +260,7 @@ fn meeting_payloads(
         .collect();
     let mut meetings: Vec<(DateTime<FixedOffset>, Value)> = Vec::new();
     for (start_ts, mut span) in meeting_spans(meeting_rows, day) {
-        let slug = start_ts
-            .with_timezone(&Local)
-            .format("%Y%m%dT%H%M%S")
-            .to_string();
+        let slug = start_ts.format("%Y%m%dT%H%M%S").to_string();
         let index = by_slug.iter().position(|(key, _)| *key == slug);
         let file = index.map(|i| by_slug.remove(i).1);
         let fields = transcript_fields(file.as_ref());
