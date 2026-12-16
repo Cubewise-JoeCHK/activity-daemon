@@ -1,0 +1,35 @@
+# OpenKnowledge brain server (activity-daemon #129) — the brain of the
+# knowledge secretary. Editor UI + API + MCP on one service: the app serves
+# loopback 3311 (local-first, by design) and ok-serve socat-forwards it onto
+# 0.0.0.0:3312 — that is the port everything external uses. Served from
+# the markdown brain folder bound at /brain; the derived sqlite state
+# (project DB, server-authority registry) is machine-local and lives in the
+# second bind (must persist or every restart pays a --reimport rebuild).
+# devbox-shared membership is what the caddy vhost resolves as upstream
+# (openknowledge:3312) — no PublishPort, tailnet-only through caddy.
+# --only server would drop the editor shell; plain start + --no-open-browser
+# is the headless-Linux UI+API+MCP mode. idle-shutdown off: it is an
+# always-on service, not a demand-spawned one.
+[Unit]
+Description=OpenKnowledge brain server (1.0.0-beta.0, rootless podman)
+
+[Container]
+ContainerName=openknowledge
+Image=localhost/openknowledge:1.0.0-beta.0
+Network=devbox-shared.network
+Volume=/srv/openknowledge/brain:/brain
+Volume=/srv/openknowledge/state:/root/.openknowledge
+WorkingDir=/brain
+Exec=ok-serve
+HealthCmd=node -e "fetch(\"http://127.0.0.1:3312/\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=5
+HealthStartPeriod=60s
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

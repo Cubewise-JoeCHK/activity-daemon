@@ -1,0 +1,13 @@
+# OpenKnowledge server (activity-daemon #129) — Node 24 + the beta CLI.
+# The npm latest tag (0.0.1) is a RESERVED-NAME placeholder ("Not released
+# on npm yet; install the app from openknowledge.ai/download") — the real CLI
+# only exists under the beta dist-tag: 1.0.0-beta.0, engines node >=24.2.0.
+# Pinned explicitly for both reasons. Debian slim (glibc) on purpose: the
+# CLI depends on better-sqlite3, whose prebuilt binaries are linux-x64-gnu —
+# alpine/musl would fall back to a source build toolchain. socat is the
+# loopback-exposure forwarder (see ok-serve); git for the brain-folder
+# versioning flow the editor drives.
+FROM docker.io/library/node:24-slim
+RUN apt-get update && apt-get install -y --no-install-recommends socat git && rm -rf /var/lib/apt/lists/*
+RUN npm install -g --omit=dev @inkeep/openknowledge@1.0.0-beta.0
+COPY ok-serve /usr/local/bin/ok-serve

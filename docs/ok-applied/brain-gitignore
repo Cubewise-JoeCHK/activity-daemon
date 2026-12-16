@@ -1,0 +1,9 @@
+# Brain-root .gitignore at /srv/openknowledge/brain (issue #129). The
+# OpenKnowledge app maintains its own .openknowledge/.gitignore, which
+# already excludes .openknowledge/local/ (machine identity, server locks,
+# tokens) and .openknowledge/worktrees/ — do not duplicate those rules here.
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~

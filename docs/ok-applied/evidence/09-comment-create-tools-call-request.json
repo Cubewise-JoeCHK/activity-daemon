@@ -1,0 +1,19 @@
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "comments",
+    "arguments": {
+      "op": {
+        "kind": "create",
+        "path": "research/ks2-canary.md",
+        "target": {
+          "kind": "document"
+        },
+        "visibility": "shared",
+        "body": "KS-2 verification thread (question carrier): this page was created, updated and commented over MCP from another devbox-shared container. Safe to archive after acceptance."
+      }
+    }
+  }
+}

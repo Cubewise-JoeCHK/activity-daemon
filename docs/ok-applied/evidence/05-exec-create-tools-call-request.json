@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/call",
+  "params": {
+    "name": "exec",
+    "arguments": {
+      "command": "mkdir -p research && cat > research/ks2-canary.md",
+      "stdin": "# KS-2 MCP write-path canary\n\nCreated by scripts/ok-mcp-verify.mjs from another container on\ndevbox-shared, against the self-hosted OpenKnowledge brain\n(activity-daemon issue #129).\n",
+      "summary": "KS-2 canary page created over MCP"
+    }
+  }
+}

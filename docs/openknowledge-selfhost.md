@@ -1,0 +1,234 @@
+# OpenKnowledge self-host runbook (ok.joechowhk.internal)
+
+Issue: activity-daemon#129 (milestone Knowledge Secretary, KS-2). Deployed
+2026-12-16. Stack: OpenKnowledge 1.0.0-beta.0 (the CLI behind the
+`ok.joechowhk.internal` editor + MCP brain of the knowledge secretary) in a
+custom Node 24 image, rootless podman quadlet on the devbox (WSL
+Ubuntu-24.04), ingress via devbox-caddy at **http://ok.joechowhk.internal**
+(plain http by house design, tailnet/WARP-only via the dnsmasq wildcard).
+
+Copies of every applied file live in `docs/ok-applied/` (no secrets exist in
+this stack — see the no-auth caveat below; MCP session tokens in the
+committed evidence are redacted). Source of truth on the box: the paths
+below.
+
+## Layout
+
+| What | Path (on devbox WSL) |
+| --- | --- |
+| Containerfile + ok-serve | `/opt/openknowledge/` |
+| Quadlet | `~/.config/containers/systemd/openknowledge.container` |
+| Brain folder (markdown, git repo) | `/srv/openknowledge/brain` |
+| Derived server state (project.sqlite, server-authority.sqlite) | `/srv/openknowledge/state` |
+| Caddyfile vhost | `/opt/infrastructure/Caddyfile` (block: `http://ok.joechowhk.internal`) |
+
+Box rules honoured: `/opt` holds definitions, `/srv` holds data; the
+container joins `devbox-shared.network` only — the caddy vhost resolves it
+as `openknowledge:3312`. No PublishPort — the tailnet reaches the brain only
+through caddy. The brain folder itself is a git repo (`main` branch; commit
+history IS the retention story — see Backup below).
+
+## Why a built image, not runtime npm install
+
+`Containerfile` FROM `docker.io/library/node:24-slim` (v24.24.0 at build
+time; the CLI's engines floor is >=24.2.0 and the WSL host node is v22, so
+the container is the only home). The npm install happens at BUILD time for
+two reasons: (1) restarts must not re-fetch npm — a runtime install into an
+ephemeral container FS means every boot needs the network and 2 minutes;
+(2) the version is pinned in the file, so image rebuilds are reproducible.
+`node:24-slim` (Debian glibc) over alpine because the CLI depends on
+better-sqlite3, whose prebuilt binaries are linux-x64-gnu — musl would need
+a compiler toolchain in the image.
+
+## npm gotcha: the `latest` tag is a placeholder
+
+`npm i -g @inkeep/openknowledge` installs **0.0.1, a reserved-name
+placeholder** whose own description says "Not released on npm yet; install
+the app from https://openknowledge.ai/download". The real CLI only exists
+under the `beta` dist-tag — pin `@inkeep/openknowledge@1.0.0-beta.0`
+explicitly (what the Containerfile does). npm also gates one install script
+(`@parcel/watcher`); it is skipped by the allowScripts policy and the server
+runs fine without it (file watching degrades, verified across this whole
+deployment).
+
+## The app is local-first — how the vhost reaches it
+
+Three deliberate defenses in the product had to be routed around for the
+vhost exposure the issue mandates (all verified live):
+
+1. **Loopback bind** — the server binds `127.0.0.1` only
+   (`.openknowledge/config.yml` states it; no `--host` flag, no env
+   override). Route: `ok-serve` socat-forwards `0.0.0.0:3312` →
+   `127.0.0.1:3311` inside the container netns. External consumers (caddy,
+   cross-container MCP clients) target **3312**.
+2. **Forwarding-header refusal** — any request carrying `X-Forwarded-For`
+   (etc.) is refused 403 `urn:openknowledge:error:host-not-allowed` ("a
+   local server serves only this machine"). Route: the caddy block strips
+   the forwarding headers (`header_up -X-Forwarded-…`).
+3. **Loopback-Host refusal** — `/api`, `/v1` and `/brain-mcp` admit only a
+   loopback Host header (`localhost`, `127.0.0.1`, `[::1]`). Route: the
+   caddy block rewrites `header_up Host localhost:3312`.
+
+Net effect: once a request reaches the app it is treated as machine-local
+and fully trusted. The ONLY access control for the whole brain is the
+`.internal` posture (tailnet/WARP + the dnsmasq wildcard) — same as every
+other .internal vhost, but here the app itself adds nothing on top. **Do
+not ever add a `.dev` tunnel alias for this vhost**; that would publish an
+unauthenticated knowledge base to the internet.
+
+## NO-AUTH caveat (acceptance 5, read before sharing anything)
+
+- There is no login, no token gate, no role model in play: the editor UI at
+  http://ok.joechowhk.internal is a fully-privileged local session for
+  anyone on the tailnet.
+- The MCP endpoint needs no bearer token — only the loopback Host header
+  (which any client can send).
+- `openknowledge rotate-token` exists for Cloud/agent pairing, not for this
+  server surface.
+- Accepted risk recorded in the issue (#129 acceptance 5). Revisit if the
+  tailnet ever grows beyond the owner's devices.
+
+## Day-2 operations
+
+```bash
+systemctl --user start openknowledge.service
+systemctl --user stop openknowledge.service     # graceful: releases locks
+systemctl --user status openknowledge.service
+podman ps --format '{{.Names}} {{.Status}}' | grep openknowledge
+journalctl --user -u openknowledge.service -f   # container stdout/stderr
+podman logs openknowledge                        # server banner + warnings
+```
+
+Health: podman-native healthcheck (fetch `127.0.0.1:3312` in-container,
+30s interval) — `Up (healthy)` in `podman ps` is the green light.
+
+Restart ingress (vhost changes) — WARNING, tunnel coupling: the
+devbox-exception cloudflared tunnel shares caddy's network namespace, so
+follow the exact sequence in docs/affine-selfhost.md ("Restart the
+ingress"). Tested twice during this deployment (2026-12-16), zero wedges.
+
+## Crash/lock recovery (beta-software corner)
+
+State machine observed live:
+
+- **Clean stop** (systemctl stop / SIGTERM): the server removes its
+  `server_authority` row and `server.lock`; next start is clean.
+- **Unclean kill** (SIGKILL / power loss): stale authority row (pid 1) +
+  stale lock are left behind. The NEXT start self-heals — log lines
+  `took over a lease left by another holder` (fence token increments) and
+  `Corrupt lock file … replacing` — and was serving again ~35s after boot
+  in the live test.
+- **The wedge to know about**: overlapping/parallel `start` attempts renew
+  the dead holder's lease between them, so each attempt prints
+  `OpenKnowledge is already opening this folder (pid 1)` (pid 1 is the
+  container init, always "alive"), waits 120s, then refuses with
+  `OK_START_ERROR … was not ready within 120 seconds`. This bit during
+  initial bring-up (several manual attempts racing each other). Recovery:
+  make sure nothing is attempting (stop the unit), wait out the 240s lease
+  TTL, start again. Last-resort surgery (snapshot first, then delete the
+  two stale rows) is documented here only because it was needed once:
+
+```bash
+systemctl --user stop openknowledge.service
+cp /srv/openknowledge/state/local/server-authority.sqlite /tmp/sa-backup.sqlite
+cp /srv/openknowledge/state/brains/<brain-id>/project.sqlite /tmp/project-backup.sqlite
+podman run --rm -v /srv/openknowledge/state:/st \
+  localhost/openknowledge:1.0.0-beta.0 node -e "
+const B=require('/usr/local/lib/node_modules/@inkeep/openknowledge/node_modules/better-sqlite3');
+const sa=new B('/st/local/server-authority.sqlite');
+sa.prepare('DELETE FROM server_authority WHERE pid=1').run(); sa.close();
+const p=new B('/st/brains/<brain-id>/project.sqlite');
+p.prepare('DELETE FROM leases').run(); p.close();"
+rm -f /srv/openknowledge/brain/.openknowledge/local/server.lock \
+      /srv/openknowledge/brain/.openknowledge/local/last-port
+systemctl --user start openknowledge.service
+```
+
+(the brain-id is the `brn_…` directory name under
+`/srv/openknowledge/state/brains/`; the sqlite module path is the npm
+global layout inside the image.)
+
+## MCP write path (what the secretary skill will call)
+
+- Endpoint: `http://openknowledge:3312/brain-mcp` from any devbox-shared
+  container (streamable HTTP MCP; `Host: localhost:3312` header required —
+  defense 3 above). Through the vhost: `http://ok.joechowhk.internal/brain-mcp`.
+- Handshake: POST `initialize` (protocol 2025-03-26) → capture the
+  `mcp-session-id` response header → POST `notifications/initialized` →
+  then `tools/list` / `tools/call`.
+- Tools (13): `exec, properties, versions, skills, skill_registry, search,
+  comments, trash, upload, read_asset, links, settings, brains`. The write
+  path the stage plan names is **exec / properties / comments**:
+  - `exec` = bash against the brain folder (text files only, brain-root
+    cwd, redirection/pipes supported) — page create/update ride on it.
+  - `comments` op kinds: `create` (`target: {kind:"document"}`, or passage
+    /property targets; `visibility: shared|private`; required: kind,
+    visibility, body), `list`, `get`, `update`, `delete`,
+    `create_message`, … — the question carrier.
+- Verifier: `scripts/ok-mcp-verify.mjs` in this repo. Run from any
+  devbox-shared container (evidence JSON per step lands in `/evidence`):
+
+```bash
+podman run --rm --network systemd-devbox-shared \
+  -v /mnt/c/Users/JoeCHK/activity-daemon/main/scripts/ok-mcp-verify.mjs:/client/ok-mcp-verify.mjs:ro \
+  -v /tmp/ok-mcp-evidence:/evidence \
+  --entrypoint node localhost/openknowledge:1.0.0-beta.0 \
+  /client/ok-mcp-verify.mjs openknowledge write
+```
+
+Committed request/response evidence: `docs/ok-applied/evidence/` (full
+write run) and `docs/ok-applied/evidence-post-restart/` (handshake after a
+service restart; its `tools/list` response was byte-identical to the
+primary run's, so only the request is kept). MCP session IDs in the
+committed evidence are redacted — they are credentials for the session
+they belong to.
+
+## Backup / retention (acceptance 3)
+
+- The brain folder is plain markdown + a git repo (`main`). Content
+  retention = git history; page-level version history and Trash are also
+  app-managed (`versions` / `trash` MCP tools).
+- `.openknowledge/local/` (machine identity, locks, session tokens) is
+  auto-ignored by the app's own `.openknowledge/.gitignore` and never
+  committed.
+- `/srv/openknowledge` is NOT yet in the offsite r2-backup set — same
+  posture as AFFiNE at its stage 1; a future issue can add it. The
+  `state/` dir is derived (rebuilt from markdown with
+  `openknowledge start --reimport` if lost), so the git repo is the real
+  asset to protect.
+- Database rebuild: `systemctl --user stop openknowledge.service`, then a
+  one-off `podman run … openknowledge start --reimport --idle-shutdown off
+  -p 3311` in the brain, then start the unit again.
+
+## Upgrade (release path)
+
+1. Check the newest beta: `npm view @inkeep/openknowledge dist-tags`
+   (useful reference: the upstream docs at docs.openknowledge.com).
+2. Bump the pinned version in BOTH the `Containerfile` and the quadlet
+   `Image=` tag; rebuild:
+   `cd /opt/openknowledge && podman build -t localhost/openknowledge:<ver> .`
+3. `systemctl --user daemon-reload && systemctl --user restart
+   openknowledge.service`, watch `podman logs`, then run the MCP verifier
+   (`write` mode) and curl the vhost.
+
+## Verification record (2026-12-16, live)
+
+- Build: `localhost/openknowledge:1.0.0-beta.0` (node v24.24.0 in-image;
+  CLI banner `openknowledge v1.0.0-beta.0`).
+- Service: `openknowledge.service` active, container `Up (healthy)`;
+  survives `systemctl --user restart` — canary page (create + update)
+  intact after restart, UI/MCP answering again.
+- Editor UI: `curl -sI http://ok.joechowhk.internal` → 200
+  (`Content-Type: text/html`, OpenKnowledge SPA) from WSL **and** from the
+  Windows host (`curl.exe` → 200).
+- MCP write path from ANOTHER container on devbox-shared (throwaway from
+  the same image): create page (`exec` mkdir+cat, `wrote […ks2-canary.md
+  op=create bytes=182]`), readback, update page (append, version
+  `…e84.1` → `…e84.2`), comment thread created
+  (`thr_7dz8m2xxcd8yn9zwfxg5cbtyw1`, shared, document target) and listed
+  back — evidence files committed under `docs/ok-applied/evidence/`.
+- Brain git repo: initialized on `main`; `.gitignore` + the app's own
+  `.openknowledge/.gitignore` keep machine-local state (`local/`,
+  `worktrees/`) out; 2 commits (init + settings/canary).
+- Caddy restart sequence run 2x per the affine runbook; no wedges; other
+  vhosts verified untouched (`workspace`, `hub` unaffected).

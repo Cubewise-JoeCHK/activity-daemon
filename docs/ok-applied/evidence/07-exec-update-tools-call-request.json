@@ -1,0 +1,12 @@
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "method": "tools/call",
+  "params": {
+    "name": "exec",
+    "arguments": {
+      "command": "printf '%s\\n' '' '- Updated by MCP write-path verification (issue #129).' >> research/ks2-canary.md",
+      "summary": "KS-2 canary page updated over MCP"
+    }
+  }
+}
