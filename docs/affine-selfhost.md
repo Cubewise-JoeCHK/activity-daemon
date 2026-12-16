@@ -53,12 +53,199 @@ The predeploy is idempotent and runs on every boot.
 - `AFFINE_BACKEND_RUNTIME_CONFIG_PATH=/root/.affine/config/config.json` and
   `DEPLOYMENT_TYPE=selfhosted` in `affine.env` (the Rust runtime ignores the
   default config path; see toeverything/AFFiNE discussion #15553).
-- `copilot.enabled: false` this stage.
+- `copilot.enabled` flipped to true in issue #125 — see the AI (copilot BYOK)
+  section below.
 - `AFFINE_INDEXER_ENABLED=false` per the official compose (lexical search
   would need a separate Manticore container — future stage).
 - `POSTGRES_HOST_AUTH_METHOD=trust` from the official compose was
   deliberately dropped: password auth via `affine-postgres.env`, DB reachable
   only on the internal network.
+
+## AI (copilot BYOK) — issue #125, applied 2026-12-16
+
+Copilot BYOK (workspace admins bring their own AI endpoint) runs editing AI
+actions (改寫、續寫、摘要、chat) against the local Lemonade Server instead of
+cloud keys. Lemonade is OpenAI-compatible and lives on the Windows host, so
+from WSL it is only reachable via the WSL NAT gateway IP:
+`http://172.25.160.1:11434/v1`, model id `Qwen4-35B-A3B-GGUF`.
+
+Config fields (verified against the v0.27.4 `config.schema.json` release
+asset — field names match it exactly):
+
+```json
+"copilot": {
+  "enabled": true,
+  "byok": {
+    "enabled": true,
+    "allowCustomEndpoint": true,
+    "allowPrivateEndpoint": true
+  }
+}
+```
+
+`allowPrivateEndpoint` is what permits BYOK endpoint probes to private
+network targets (172.16.0.0/12) — without it the UI probe of the Lemonade
+endpoint is refused. `server.externalUrl` is untouched (CORS allowlist is
+built from it).
+
+Two config layers exist; keep them consistent:
+
+1. The file `/opt/affine/config/config.json` (mounted at
+   `/root/.affine/config`) — read at startup, nested-object form as above.
+2. DB overrides in the `app_configs` table — written by the CLI
+   `import-config`, which the running server applies over the file.
+
+`import-config` quirk (verified live): the import file must use the DOTTED
+descriptor keys — a nested `"byok": {...}` object fails validation with
+`Unknown config [byok]` and writes nothing (validation runs before save).
+
+```bash
+cat > /opt/affine/config/byok-import.json <<'EOF'
+{
+  "copilot": {
+    "enabled": true,
+    "byok.enabled": true,
+    "byok.allowCustomEndpoint": true,
+    "byok.allowPrivateEndpoint": true
+  }
+}
+EOF
+podman exec -e SERVER_FLAVOR=script affine node ./dist/main.js \
+  import-config /root/.affine/config/byok-import.json
+rm /opt/affine/config/byok-import.json
+# then verify the rows landed:
+podman exec affine-postgres psql -U affine -d affine \
+  -c "SELECT id, value FROM app_configs WHERE id LIKE 'copilot%';"
+```
+
+The plain `node ./dist/main.js` form is the image's own `cli` script
+(`package.json`: `cross-env SERVER_FLAVOR=script node ./dist/main.js`);
+`import-config [path]` is a listed subcommand of `--help`. Older
+`node --import ./scripts/register.js` incantations do not apply to 0.27.4.
+
+Restart after a config change is the plain stack restart (no vhost change,
+so the caddy/cloudflared dance does NOT apply):
+
+```bash
+systemctl --user restart affine.target
+```
+
+Post-restart verification (all green 2026-12-16): three containers healthy;
+`curl -s http://workspace.joechowhk.internal/graphql -H 'content-type:
+application/json' -d '{"query":"{ serverConfig { features } }"}'` lists
+`Copilot` in features (the CopilotFeatureService flips that feature from
+`copilot.enabled` at config.init); Lemonade still fetchable from inside the
+container.
+
+Owner UI steps (final acceptance check): sign in → workspace Settings →
+Integrations → AI BYOK → add a provider of type **OpenAI** → endpoint
+`http://172.25.160.1:11434/v1` → model id `Qwen4-35B-A3B-GGUF` → API key:
+any non-blank placeholder (Lemonade does not validate keys — but see the
+regression section below: blank/whitespace keys 500) → save, then run one
+AI edit action in the editor. Capability choice matters: Connect runs a
+probe and blocks until every declared check verifies — against this
+Lemonade build `chat` and `tool_calling` (Actions) verify, `structured`
+fails with `invalid_response`, so leave "Structured output" OFF for this
+model (vision/transcript declare no probe checks and are harmless).
+
+Caveats:
+
+- **Dynamic IP** — `172.25.160.1` is the WSL NAT gateway address of the
+  Windows host; it can change after host network changes or reboots.
+  Re-find it with `ip route show default` in WSL (gateway column) and
+  update the endpoint in AI BYOK settings to match.
+- **Usage cap** — community notes for older AFFiNE versions mention an
+  unlimited-copilot flag; 0.27.4 has no such config flag (the schema's
+  `flags` module only carries `allowGuestDemoWorkspace`) and selfhosted has
+  no payment module — no cap applies. BYOK usage is recorded as
+  quota-exempt (`countQuotaExemptByokUsage` in the server dist).
+- **Known limitation, out of scope** — workspace indexing / semantic search
+  stays Gemini-bound; BYOK here covers the editing AI actions only.
+
+### Lemonade host fact: `reasoning_effort` template mismatch (fixed 2026-12-16)
+
+AFFiNE chat with "Extended thinking" ON sends `reasoning_effort: "medium"`
+(hardcoded `effort:"medium"` in the 0.27.4 dist when the turn enables
+reasoning; no config knob exists for the value). The Qwen4-35B GGUF chat
+template accepts only `xhigh / high / low / off` (its own jinja check), so
+llama-server 400s: `reasoning_effort "medium" is not supported by the chat
+template, supported levels: low, high, xhigh` — AFFiNE shows the turn as
+failed. The activity pipeline is unaffected (it never sends
+reasoning_effort).
+
+Fix applied on the Lemonade host (Windows): patched chat template file
+`C:\ai-models\lemonade-templates\Qwen4-35B-A3B-chat-template.jinja` — the
+GGUF's embedded template extracted from `tokenizer.chat_template` metadata
+plus two lines: `medium` added to the accepted-levels tuple and a remap
+`{%- if reasoning_effort == 'medium' -%}{%- set reasoning_effort = 'high'
+-%}{%- endif -%}` right after the validation block (medium ≡ high; the
+template only branches on `off`). Wired via Lemonade config
+`llamacpp.vulkan_args` (this box runs the vulkan backend): applied with
+`POST /internal/set` (`{"llamacpp":{"vulkan_args":"--flash-attn on
+--chat-template-file C:/ai-models/lemonade-templates/
+Qwen4-35B-A3B-chat-template.jinja"}}`), then `POST /v1/unload` + one warm
+request to reload — the ~1-2 min reload drops every consumer of the model
+during the window. Verified: medium/high/xhigh/plain all 200 afterwards.
+
+Operational notes:
+
+- Lemonade's launcher IGNORES the generic `llamacpp.args` config key for
+  this build — only the backend-specific key (`vulkan_args` here) reaches
+  the llama-server command line (verified via `Get-CimInstance
+  Win32_Process`). Configure flags through the backend-specific key.
+- The config edit persists in Lemonade's config.json via `/internal/set`
+  (no lemond restart needed) but llama-server bakes args at model LOAD — a
+  config change requires unload + reload to take effect.
+- Template maintenance: if the GGUF is re-downloaded/updated, re-export
+  `tokenizer.chat_template` from the new file and re-apply the two-line
+  patch. Rollback: remove `--chat-template-file …` from `llamacpp.
+  vulkan_args` and reload — the model's embedded template takes over again.
+- Without this patch the owner-side workaround is toggling "Extended
+  thinking" OFF in the AFFiNE chat panel (per-user client state; the
+  request then carries no reasoning_effort at all).
+
+### Regression 2026-12-16: "Connection failed" / `credential is required`
+
+Owner hit `Connection failed` on BOTH "Test connection" and "Connect";
+server logs: repeated GraphQL `internal_server_error: Error: credential is
+required`. Root cause (verified by live repro on the running stack):
+
+- The 0.27.4 runtime throws a bare 500 — not a 400 — when the API key
+  arriving in the GraphQL input is blank. An **empty or whitespace-only**
+  key (`""`, `"   "`) in `probeWorkspaceByokDraft` /
+  `createWorkspaceByokProfile` reproduces `Error: credential is required`
+  exactly; a `null` key on a fresh draft gives the sibling 500
+  `draft probe requires either credential or stored profile revision`; an
+  **unreadable stored credential** gives `credential_unavailable`. Any
+  non-empty string works (probe `verified`, create persists, stored probe
+  decrypts) — Lemonade ignores the key value.
+- UI wiring (from the frontend bundle): the Connect button runs the draft
+  probe FIRST and only saves if it passes, so one failing probe fails both
+  buttons identically. The dialog's enable-flag tests the key field
+  UNTRIMMED (`!!$`), so a whitespace key passes the UI and dies server-side;
+  the API-key state is also reset to empty on dialog open. Net: make sure
+  the API key field really contains a non-blank placeholder before clicking.
+- Upstream gap (0.27.4, not fixable server-side here): blank keys should be
+  a 400 user-input error; instead they surface as 500 + generic UI failure.
+
+Server config: `crypto.privateKey` is REQUIRED for persistent BYOK (the
+runtime encrypts workspace API keys into `ai_workspace_byok_configs.
+encrypted_api_key`, envelope `byok:v1:…`; its own error strings say
+"stable crypto.privateKey is required for/when persistent BYOK"). Applied
+2026-12-16: stable EC P-256 PKCS#8 PEM generated with AFFiNE's own fallback
+generator (`generateKeyPairSync("ec",{namedCurve:"prime256v1"})`), written
+into `/opt/affine/config/config.json` under `"crypto"`; stack restarted;
+stored-profile probe re-verified green afterwards. It lives in the config
+file (NOT `AFFINE_PRIVATE_KEY` env) because the node CryptoHelper parses the
+value as PEM — a systemd EnvironmentFile cannot carry the newlines. Anything
+encrypted under the previous empty-config derivation breaks on the switch
+(verified: old row turned `credential_unavailable`) — delete and re-add
+profiles after changing the key. The repo mirror
+`docs/affine-applied/config.json` carries a PLACEHOLDER PEM; the real key
+exists only on the box (never commit it). Worktree test flow for repro:
+mint a short-lived admin session row (user_sessions needs a UUID
+`session_id` — the cookie parser validates it as a UUID), call the
+`probeWorkspaceByokDraft` GraphQL mutation, then remove the debug rows.
 
 ## Day-2 operations
 
