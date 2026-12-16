@@ -248,3 +248,11 @@ read inside the SAME exec command, my two-call read-then-write never
 satisfied it. Fixed (single-command read + quoted-heredoc write, unique
 delimiter), synced to the canonical repo copy, re-verified: overwrite of
 an existing page, create-then-overwrite, guard refusals still exit 2.
+
+**Post-review hardening** (same day): `mv` learned a no-clobber refusal
+(an existing destination would have been silently overwritten — deletion
+in a no-delete tool; now exits 4 with a clear message, destination
+untouched), and the usage guards gained correct arity checks (a missing
+`<to>`/`<quote>` argument had crashed with exit 3 instead of the usage
+refusal; now exit 2). All re-verified live from the gateway container
+after syncing the canonical copies.
