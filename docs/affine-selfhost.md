@@ -162,6 +162,48 @@ Caveats:
 - **Known limitation, out of scope** — workspace indexing / semantic search
   stays Gemini-bound; BYOK here covers the editing AI actions only.
 
+### Lemonade host fact: `reasoning_effort` template mismatch (fixed 2026-12-16)
+
+AFFiNE chat with "Extended thinking" ON sends `reasoning_effort: "medium"`
+(hardcoded `effort:"medium"` in the 0.27.4 dist when the turn enables
+reasoning; no config knob exists for the value). The Qwen4-35B GGUF chat
+template accepts only `xhigh / high / low / off` (its own jinja check), so
+llama-server 400s: `reasoning_effort "medium" is not supported by the chat
+template, supported levels: low, high, xhigh` — AFFiNE shows the turn as
+failed. The activity pipeline is unaffected (it never sends
+reasoning_effort).
+
+Fix applied on the Lemonade host (Windows): patched chat template file
+`C:\ai-models\lemonade-templates\Qwen4-35B-A3B-chat-template.jinja` — the
+GGUF's embedded template extracted from `tokenizer.chat_template` metadata
+plus two lines: `medium` added to the accepted-levels tuple and a remap
+`{%- if reasoning_effort == 'medium' -%}{%- set reasoning_effort = 'high'
+-%}{%- endif -%}` right after the validation block (medium ≡ high; the
+template only branches on `off`). Wired via Lemonade config
+`llamacpp.vulkan_args` (this box runs the vulkan backend): applied with
+`POST /internal/set` (`{"llamacpp":{"vulkan_args":"--flash-attn on
+--chat-template-file C:/ai-models/lemonade-templates/
+Qwen4-35B-A3B-chat-template.jinja"}}`), then `POST /v1/unload` + one warm
+request to reload — the ~1-2 min reload drops every consumer of the model
+during the window. Verified: medium/high/xhigh/plain all 200 afterwards.
+
+Operational notes:
+
+- Lemonade's launcher IGNORES the generic `llamacpp.args` config key for
+  this build — only the backend-specific key (`vulkan_args` here) reaches
+  the llama-server command line (verified via `Get-CimInstance
+  Win32_Process`). Configure flags through the backend-specific key.
+- The config edit persists in Lemonade's config.json via `/internal/set`
+  (no lemond restart needed) but llama-server bakes args at model LOAD — a
+  config change requires unload + reload to take effect.
+- Template maintenance: if the GGUF is re-downloaded/updated, re-export
+  `tokenizer.chat_template` from the new file and re-apply the two-line
+  patch. Rollback: remove `--chat-template-file …` from `llamacpp.
+  vulkan_args` and reload — the model's embedded template takes over again.
+- Without this patch the owner-side workaround is toggling "Extended
+  thinking" OFF in the AFFiNE chat panel (per-user client state; the
+  request then carries no reasoning_effort at all).
+
 ### Regression 2026-12-16: "Connection failed" / `credential is required`
 
 Owner hit `Connection failed` on BOTH "Test connection" and "Connect";
