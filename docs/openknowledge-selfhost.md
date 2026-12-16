@@ -171,6 +171,11 @@ global layout inside the image.)
 
 ## MCP write path (what the secretary skill will call)
 
+The secretary skill itself is KS-3 (issue #130): its daily loop, the
+`ks_mcp.mjs` client it uses for this path, deployment and the live-cycle
+record live in **docs/knowledge-secretary.md** (canonical skill copies in
+`docs/ks-applied/`). This section documents the underlying endpoint.
+
 - Endpoint: `http://openknowledge:3312/brain-mcp` from any devbox-shared
   container (streamable HTTP MCP; `Host: localhost:3312` header required —
   defense 3 above). This container-to-container path does NOT touch caddy
