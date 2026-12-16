@@ -4,8 +4,14 @@ Issue: activity-daemon#129 (milestone Knowledge Secretary, KS-2). Deployed
 2026-12-16. Stack: OpenKnowledge 1.0.0-beta.0 (the CLI behind the
 `ok.joechowhk.internal` editor + MCP brain of the knowledge secretary) in a
 custom Node 24 image, rootless podman quadlet on the devbox (WSL
-Ubuntu-24.04), ingress via devbox-caddy at **http://ok.joechowhk.internal**
-(plain http by house design, tailnet/WARP-only via the dnsmasq wildcard).
+Ubuntu-24.04), ingress via devbox-caddy at
+**https://ok.joechowhk.internal** (`tls internal`, tailnet/WARP-only via
+the dnsmasq wildcard). Originally plain http like every .internal vhost;
+switched to the documented TLS upgrade the same day (#129 regression
+follow-up): the UI needs a **secure context** — `crypto.randomUUID` is
+exposed by browsers only on https/localhost, and the plain-http tab
+crashed on load ("crypto.randomUUID is not a function"). See the vhost
+section below and the verification record.
 
 Copies of every applied file live in `docs/ok-applied/` (no secrets exist in
 this stack — see the no-auth caveat below; MCP session tokens in the
@@ -20,7 +26,7 @@ below.
 | Quadlet | `~/.config/containers/systemd/openknowledge.container` |
 | Brain folder (markdown, git repo) | `/srv/openknowledge/brain` |
 | Derived server state (project.sqlite, server-authority.sqlite) | `/srv/openknowledge/state` |
-| Caddyfile vhost | `/opt/infrastructure/Caddyfile` (block: `http://ok.joechowhk.internal`) |
+| Caddyfile vhost | `/opt/infrastructure/Caddyfile` (block: `ok.joechowhk.internal`, scheme-less + `tls internal`) |
 
 Box rules honoured: `/opt` holds definitions, `/srv` holds data; the
 container joins `devbox-shared.network` only — the caddy vhost resolves it
@@ -76,10 +82,20 @@ other .internal vhost, but here the app itself adds nothing on top. **Do
 not ever add a `.dev` tunnel alias for this vhost**; that would publish an
 unauthenticated knowledge base to the internet.
 
+TLS (since the #129 regression follow-up, same day): the vhost is
+**scheme-less with `tls internal`** — TLS terminates at caddy with the
+devbox Caddy CA (the git-vhost pattern), and the http leg 308s to https.
+The upstream path is untouched: caddy still speaks plain http to the socat
+forwarder with the same header surgery, so all three local-first defenses
+above behave identically on both legs (re-verified live after the switch —
+see the verification record). The scheme-less form (vs the git vhost's
+http+https twin blocks) is deliberate: the plain-http UI was the broken
+one, so the http leg must redirect, not answer.
+
 ## NO-AUTH caveat (acceptance 5, read before sharing anything)
 
 - There is no login, no token gate, no role model in play: the editor UI at
-  http://ok.joechowhk.internal is a fully-privileged local session for
+  https://ok.joechowhk.internal is a fully-privileged local session for
   anyone on the tailnet.
 - The MCP endpoint needs no bearer token — only the loopback Host header
   (which any client can send).
@@ -87,6 +103,11 @@ unauthenticated knowledge base to the internet.
   server surface.
 - Accepted risk recorded in the issue (#129 acceptance 5). Revisit if the
   tailnet ever grows beyond the owner's devices.
+- **Owner browser note (TLS)**: the cert is issued by the devbox Caddy
+  internal CA, so the FIRST visit warns until the Caddy root CA is trusted.
+  Trusting the CA is the OWNER's decision (PM will offer the install);
+  clicking through the warning also restores full functionality — either
+  way the page loads in a secure context and `crypto.randomUUID` works.
 
 ## Day-2 operations
 
@@ -152,7 +173,10 @@ global layout inside the image.)
 
 - Endpoint: `http://openknowledge:3312/brain-mcp` from any devbox-shared
   container (streamable HTTP MCP; `Host: localhost:3312` header required —
-  defense 3 above). Through the vhost: `http://ok.joechowhk.internal/brain-mcp`.
+  defense 3 above). This container-to-container path does NOT touch caddy
+  and is unaffected by the TLS switch (re-verified live). Through the
+  vhost: `https://ok.joechowhk.internal/brain-mcp` (curl needs `-k` until
+  the owner trusts the Caddy CA).
 - Handshake: POST `initialize` (protocol 2025-03-26) → capture the
   `mcp-session-id` response header → POST `notifications/initialized` →
   then `tools/list` / `tools/call`.
@@ -218,9 +242,11 @@ they belong to.
 - Service: `openknowledge.service` active, container `Up (healthy)`;
   survives `systemctl --user restart` — canary page (create + update)
   intact after restart, UI/MCP answering again.
-- Editor UI: `curl -sI http://ok.joechowhk.internal` → 200
+- Editor UI: `curl -sI https://ok.joechowhk.internal` → HTTP/2 200
   (`Content-Type: text/html`, OpenKnowledge SPA) from WSL **and** from the
-  Windows host (`curl.exe` → 200).
+  Windows host (`curl.exe -k` → 200). Diagnosed live before the fix: the
+  served main bundle (`assets/index-D3XSCimg.js`) contains the
+  `randomUUID` call that crashed the plain-http tab.
 - MCP write path from ANOTHER container on devbox-shared (throwaway from
   the same image): create page (`exec` mkdir+cat, `wrote […ks2-canary.md
   op=create bytes=182]`), readback, update page (append, version
@@ -232,3 +258,35 @@ they belong to.
   `worktrees/`) out; 2 commits (init + settings/canary).
 - Caddy restart sequence run 2x per the affine runbook; no wedges; other
   vhosts verified untouched (`workspace`, `hub` unaffected).
+
+### TLS regression fix (2026-12-16, live; #129 follow-up)
+
+- Symptom (owner): ok.joechowhk.internal tab errors on load —
+  "crypto.randomUUID is not a function". Diagnosis confirmed: secure
+  contexts (https/localhost) only expose `crypto.randomUUID`; the main
+  bundle calls it and the vhost was plain http.
+- Fix: the ok vhost block switched to the documented future path —
+  scheme-less site block + `tls internal` (Caddy CA, git-vhost pattern);
+  http leg auto-308s to https. Applied with the documented
+  cloudflared-coupled reload sequence (3rd run, no wedge).
+- Verified after the switch:
+  - `curl -skI https://ok.joechowhk.internal` → HTTP/2 200 (WSL);
+    `curl.exe -sk` → 200 (Windows).
+  - `curl -sI http://ok.joechowhk.internal` → 308 Permanent Redirect,
+    `Location: https://ok.joechowhk.internal/`.
+  - Cert issuer: `CN=Caddy Local Authority - ECC Intermediate` (the devbox
+    internal CA — owner sees a cert warning until the CA is trusted).
+  - Header surgery intact on both legs: `/v1/docs` over https → 200 (the
+    loopback-Host and forwarding-header rewrites still pass the app's
+    local-first checks).
+  - Other vhosts unaffected: hub http 200 / https 200, git http 200 /
+    https 200, timesheet-prod untouched; `devbox-caddy` and
+    `devbox-cloudflared` active, no podman wedge.
+  - Container-to-container MCP (openknowledge:3312 direct, no caddy):
+    full verifier `write` run green — update (version `…e84.2` → `…e84.3`)
+    and comment thread `thr_78zyg0rjg28hqsjg8d2j39gb9m` created + listed.
+    (The `create` step's overwrite-unread refusal is the app's correct
+    concurrency guard against re-running the verifier on an existing
+    canary — the MCP transport itself answered 200.)
+- Owner follow-up (PM): offer the Caddy root CA trust install; until then
+  the browser cert warning click-through restores the full UI.
