@@ -4,6 +4,9 @@
     "name": "AFFiNE Self-hosted",
     "externalUrl": "http://workspace.joechowhk.internal"
   },
+  "crypto": {
+    "privateKey": "-----BEGIN PRIVATE KEY-----\n<PLACEHOLDER — real stable EC P-256 PKCS#8 PEM lives only in /opt/affine/config/config.json on the devbox, never commit it>\n-----END PRIVATE KEY-----\n"
+  },
   "copilot": {
     "enabled": true,
     "byok": {
