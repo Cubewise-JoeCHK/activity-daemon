@@ -1,5 +1,63 @@
 # AFFiNE self-host runbook (workspace.joechowhk.internal)
 
+> **RETIRED 2026-12-16 (activity-daemon#133)** — the stack is decommissioned.
+> This runbook stays as the retirement + revival record; everything below is
+> historical unless a section says otherwise.
+>
+> **Why:** owner decision 2026-12-16, recorded on #127 (verbatim:
+> 「就直接不要AFFiNE吧... 我需要的是wiki」). The knowledge surface is now the
+> OpenKnowledge wiki (ok.joechowhk.internal, #129); AFFiNE (#120/#125) was
+> retired, not deleted — retirement is reversible by design.
+>
+> **What was done (2026-12-16, live box):**
+>
+> - Final verified pg_dump: `/srv/affine/backups/affine-db-20261216-210106.sql.gz`
+>   (94 KB; restore-tested into a scratch DB with `ON_ERROR_STOP=1`,
+>   91/91 public tables matching the live DB).
+> - Stack stopped and off at boot: `systemctl --user disable affine.target`
+>   AND the quadlet-generated units masked (`affine.service`,
+>   `affine-postgres.service`, `affine-redis.service`,
+>   `affine-network.service`). Masking is required, not optional: quadlet's
+>   generator re-links those units into `default.target` on EVERY
+>   daemon-reload, so a plain disable does not survive a reboot (verified
+>   live — disable, then daemon-reload, then the units were back as
+>   `generated`/wanted). Masked units cannot be started, so the containers
+>   stay down across WSL reboots while the quadlet files remain on disk.
+>   Note: stopping via the target alone did not propagate to the members
+>   (masked members) — stop the three units explicitly.
+> - Ingress: the `http://workspace.joechowhk.internal` vhost block removed
+>   from `/opt/infrastructure/Caddyfile`; caddy reloaded with the
+>   cloudflared-coupled sequence below. Post-check: ok. and hub. 200,
+>   workspace unusable — the http leg gets the box-wide generic
+>   unmatched-host 308→https (identical for ANY unknown *.internal name,
+>   same posture as the retired tm1-*/cw. vhosts) and the https leg
+>   dead-ends at TLS (no cert for the host). No AFFiNE upstream exists.
+> - The daily 04:00 pg_dump cron line (and its comment) removed from the
+>   user crontab; no dumps are scheduled any more.
+>
+> **What remains on disk (untouched):** `/srv/affine/{postgres,storage,
+> backups}` (incl. the final verified dump above — no prune can remove it
+> now that the cron is gone), `/opt/affine/{config,quadlets,scripts}`,
+> quadlet files `~/.config/containers/systemd/affine*`, hand-written units
+> `~/.config/systemd/user/affine{,-migration}.*`, and the pre-retirement
+> Caddyfile/crontab copies in `~/assets/affine-retire/`.
+>
+> **How to revive:**
+>
+> 1. `systemctl --user unmask affine.service affine-postgres.service
+>    affine-redis.service affine-network.service`
+> 2. `systemctl --user daemon-reload`
+> 3. `systemctl --user start affine.target` (postgres → redis → migration
+>    → app; watch `journalctl --user -u affine-migration.service`)
+> 4. Re-add the vhost from `docs/affine-applied/caddyfile-block.conf` into
+>    `/opt/infrastructure/Caddyfile` using the cloudflared-coupled sequence
+>    below — bring the stack up BEFORE the vhost.
+> 5. Re-add the 04:00 cron line (Backup section below) if scheduled dumps
+>    are wanted again; run `/opt/affine/scripts/backup.sh` once and
+>    check `/srv/affine/backups/backup.log`.
+> 6. Verify: three containers healthy, vhost answers 302 → login, and
+>    ok./hub. vhosts unaffected.
+
 Issue: activity-daemon#120 (milestone affine-stage-1). Deployed 2026-12-15.
 Stack: AFFiNE 0.27.4 (ghcr.io/toeverything/affine) + its own pgvector pg16 +
 redis 8.2, rootless podman quadlets on the devbox (WSL Ubuntu-24.04), ingress
@@ -61,7 +119,12 @@ The predeploy is idempotent and runs on every boot.
   deliberately dropped: password auth via `affine-postgres.env`, DB reachable
   only on the internal network.
 
-## AI (copilot BYOK) — issue #125, applied 2026-12-16
+## AI (copilot BYOK) — issue #125, applied 2026-12-16 — **RETIRED with AFFiNE (#133)**
+
+> Everything in this section is AFFiNE-specific (copilot config, BYOK
+> profiles, the UI steps) and is retired with the stack; kept as the
+> historical record and for revival. The Lemonade-host subsection below is
+> the exception — see its own banner.
 
 Copilot BYOK (workspace admins bring their own AI endpoint) runs editing AI
 actions (改寫、續寫、摘要、chat) against the local Lemonade Server instead of
@@ -162,7 +225,13 @@ Caveats:
 - **Known limitation, out of scope** — workspace indexing / semantic search
   stays Gemini-bound; BYOK here covers the editing AI actions only.
 
-### Lemonade host fact: `reasoning_effort` template mismatch (fixed 2026-12-16)
+### Lemonade host fact: `reasoning_effort` template mismatch (fixed 2026-12-16) — **STILL LIVE**
+
+> This one is a Lemonade-host (Windows) fact, NOT an AFFiNE fact: the
+> chat-template patch and the operational notes below serve every
+> OpenAI-compatible consumer of the box (the activity pipeline, the wiki
+> pipeline's chat work) — they stay live after the AFFiNE retirement
+> (#133). AFFiNE just happened to be the consumer that exposed the bug.
 
 AFFiNE chat with "Extended thinking" ON sends `reasoning_effort: "medium"`
 (hardcoded `effort:"medium"` in the 0.27.4 dist when the turn enables
@@ -204,7 +273,7 @@ Operational notes:
   thinking" OFF in the AFFiNE chat panel (per-user client state; the
   request then carries no reasoning_effort at all).
 
-### Regression 2026-12-16: "Connection failed" / `credential is required`
+### Regression 2026-12-16: "Connection failed" / `credential is required` — **RETIRED with AFFiNE (#133)**
 
 Owner hit `Connection failed` on BOTH "Test connection" and "Connect";
 server logs: repeated GraphQL `internal_server_error: Error: credential is
@@ -284,7 +353,15 @@ ingress outages hit on 2026-12-15 were both podman dependency wedges, not
 caddy config errors — but a vhost whose upstream doesn't exist yet is a
 502-waiting-to-happen, and there is no reason to sequence it that way.)
 
-## Backup (AC: scheduled pg_dump)
+## Backup (AC: scheduled pg_dump) — **cron RETIRED (#133)**; script and line kept for revival
+
+The scheduled dump is retired with the stack: the cron line (and its
+comment) was removed from the user crontab on 2026-12-16 — nothing dumps
+on a schedule any more, and the final pre-retirement dump
+`affine-db-20261216-210106.sql.gz` sits in `/srv/affine/backups/`
+(restore-verified, 91/91 tables). With the cron gone, no prune can ever
+remove it. Manual `/opt/affine/scripts/backup.sh` still works when the
+stack is running. The 04:00 line below is the revival reference:
 
 Daily 04:00 host cron (staggered after the 03:00 TM1 backup, before the
 04:30 r2-backup timer):
@@ -303,7 +380,7 @@ Offsite (restic/R2) coverage is NOT wired for AFFiNE this stage — same
 posture as the TM1 pg backups; a future issue can add `/srv/affine` to
 r2-backup.
 
-## Upgrade (release path)
+## Upgrade (release path) — **RETIRED with AFFiNE (#133)**; kept for revival
 
 1. Check the latest stable tag (0.27.5 was still beta at deploy time):
    `gh api repos/toeverything/AFFiNE/releases --jq '[.[].tag_name][0:10]'`
