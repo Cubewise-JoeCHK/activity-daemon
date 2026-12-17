@@ -1,0 +1,22 @@
+# Prefect host worker (activity-daemon #145) — prefect-phase1.
+# Runs from the host venv (~/.local/prefect-venv, built by
+# prefect-worker-bootstrap.sh) at the SAME pinned Prefect version as the
+# server container (3.9.8). Talks to the server container over host
+# loopback (127.0.0.1:4200 — the quadlet publishes the API port there
+# ONLY): the Prefect API client cannot authenticate through the caddy
+# vhost's HTTP basic auth, so the vhost is browser/UI access only (issue
+# AC amended by PM decision).
+# The work pool name below must match the pool created by the bootstrap.
+[Unit]
+Description=Prefect worker (3.9.8, host venv, pool devbox-host)
+After=prefect-server.service
+
+[Service]
+Environment=PREFECT_API_URL=http://127.0.0.1:4200/api
+Environment=PREFECT_SERVER_ANALYTICS_ENABLED=false
+ExecStart=%h/.local/prefect-venv/bin/prefect worker start --pool devbox-host
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

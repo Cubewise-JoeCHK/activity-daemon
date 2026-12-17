@@ -1,0 +1,42 @@
+# Prefect orchestration server (activity-daemon #145) — prefect-phase1.
+# Official pinned image, same version as the host worker venv
+# (prefect-worker-bootstrap.sh). SQLite state lives under PREFECT_HOME,
+# bind-mounted from /srv/prefect (box rule: /srv = data).
+# Joins devbox-shared so the caddy vhost resolves prefect-server:4200. The
+# API port is ALSO published on host loopback ONLY (127.0.0.1:4200) for the
+# host-level worker — the Prefect API client cannot authenticate through
+# the vhost's HTTP basic auth (issue AC amended by PM decision), and a
+# loopback bind never exposes the port on a routable interface: the
+# tailnet reaches this server through caddy only.
+# Analytics disabled for the LAN-only posture (env name verified against
+# the pinned image: `prefect config view --show-defaults` — it is the only
+# phone-home setting with an endpoint default; the PREFECT_TELEMETRY_* OTLP
+# settings ship with no endpoint unless one is configured).
+# podman-4.9 quadlet rules on this box: Environment= (NOT Env= — the
+# generator aborts the whole unit), and verify with a manual generator run
+# before daemon-reload (docs/openknowledge-selfhost.md).
+[Unit]
+Description=Prefect orchestration server (3.9.8, rootless podman)
+
+[Container]
+ContainerName=prefect-server
+Image=docker.io/prefecthq/prefect:3.9.8-python3.12
+Network=devbox-shared.network
+Volume=/srv/prefect:/var/lib/prefect
+PublishPort=127.0.0.1:4200:4200
+Environment=PREFECT_HOME=/var/lib/prefect
+Environment=PREFECT_SERVER_API_HOST=0.0.0.0
+Environment=PREFECT_SERVER_ANALYTICS_ENABLED=false
+Exec=prefect server start
+HealthCmd=python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:4200/api/health\")"
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=5
+HealthStartPeriod=60s
+
+[Service]
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
