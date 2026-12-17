@@ -3,16 +3,34 @@
 Deployed 2026-12-17 on the devbox (WSL Ubuntu-24.04). Stack: Prefect
 **3.9.8** (pinned everywhere), server as a rootless podman quadlet (SQLite
 on `/srv/prefect`), worker as a systemd **user** service from a host venv,
-ingress via devbox-caddy at **http://prefect.joechowhk.internal** behind
-basic auth. Repo is canonical (same convention as `docs/ks-applied/`,
-`docs/ok-applied/`): every applied file lives here; the diff/verify
-commands below are the drift check.
+ingress via devbox-caddy at **http://prefect.joechowhk.internal** — no
+auth, by owner decision 2026-12-18 (single-owner tailnet; the flow steps
+execute host commands, so exposure stays tailnet-only regardless). Repo is
+canonical (same convention as `docs/ks-applied/`, `docs/ok-applied/`):
+every applied file lives here; the diff/verify commands below are the
+drift check.
 
-AC amendment (PM decision, recorded on the issue): the worker does NOT
-connect over the vhost — the Prefect API client cannot authenticate
-through HTTP basic auth. The server's API port is published on host
-loopback only (`127.0.0.1:4200`) and the worker's `PREFECT_API_URL` points
-there; the caddy vhost + basic auth serve browser/UI access only.
+AC amendments (PM decisions, recorded on the issue):
+- The worker does NOT connect over the vhost — the server's API port is
+  published on host loopback only (`127.0.0.1:4200`) and the worker's
+  `PREFECT_API_URL` points there; the caddy vhost serves browser/UI
+  access only.
+- `PREFECT_UI_API_URL=http://prefect.joechowhk.internal/api` is set on the
+  server: without it the UI calls `http://0.0.0.0:4200` (built from the
+  bind host) and the dashboard shows "Unable to connect to Prefect
+  server" even though the API is reachable. Found live 2026-12-18.
+- Direct deep links (e.g. pasting `/v2/dashboard`) 404 on this build —
+  the SPA routes work when you enter at `/` and navigate inside the UI
+  (the app itself redirects to its `/v2/...` client routes).
+
+Auth history: deployed 2026-12-17 with caddy basic auth; the owner chose
+to remove it 2026-12-18. Re-enable (files kept on the box): re-add
+`import /data/static/prefect-basic-auth.conf` as the first line of the
+block in `/opt/infrastructure/Caddyfile`, then
+`podman exec devbox-caddy caddy reload --config /etc/caddy/Caddyfile`.
+The hash snippet (`devbox-caddy-data:/data/static/`) and the plaintext
+recovery copy (`/opt/infrastructure/prefect-auth.env`, 600) remain only
+for that revert.
 
 ## Layout (what is deployed where)
 
@@ -22,8 +40,8 @@ there; the caddy vhost + basic auth serve browser/UI access only.
 | Worker unit | `prefect-worker.service` | `~/.config/systemd/user/prefect-worker.service` (+ mirror in `/opt/prefect/`) |
 | Worker venv bootstrap | `prefect-worker-bootstrap.sh` | `/opt/prefect/prefect-worker-bootstrap.sh` (executable) |
 | caddy vhost block | `caddyfile-block.conf` | appended to `/opt/infrastructure/Caddyfile` |
-| basic-auth snippet (hash only) | — (secret; NOT in repo) | `devbox-caddy-data:/data/static/prefect-basic-auth.conf` (imported by the vhost block) |
-| Plaintext recovery copy | — (secret; NOT in repo) | `/opt/infrastructure/prefect-auth.env` (chmod 600, owner joechk) |
+| basic-auth snippet (hash only, unused — revert only) | — (secret; NOT in repo) | `devbox-caddy-data:/data/static/prefect-basic-auth.conf` |
+| Plaintext recovery copy (unused — revert only) | — (secret; NOT in repo) | `/opt/infrastructure/prefect-auth.env` (chmod 600, owner joechk) |
 | Server SQLite state | — | `/srv/prefect` (bind-mounted to `PREFECT_HOME=/var/lib/prefect` in the container) |
 
 Conventions honoured: `/opt` = definitions, `/srv` = data; the container
@@ -58,15 +76,10 @@ systemctl --user enable --now prefect-worker.service
 ln -sfn /run/user/1000/systemd/generator/prefect-server.service ~/.config/systemd/user/default.target.wants/prefect-server.service
 
 # caddy (only AFTER the server is up)
-# 1. credential: PW=$(openssl rand -base64 18); hash inside the container:
-#    printf '%s\n' "$PW" | podman exec -i devbox-caddy caddy hash-password
-# 2. snippet: printf 'basic_auth {\n\tprefect %s\n}\n' "$HASH" > /tmp/pba.conf
-#    podman cp /tmp/pba.conf devbox-caddy:/data/static/prefect-basic-auth.conf
-#    podman exec devbox-caddy chmod 644 /data/static/prefect-basic-auth.conf
-# 3. recovery copy: install -o joechk -g joechk -m 600 env-file /opt/infrastructure/prefect-auth.env
-# 4. append docs/prefect-applied/caddyfile-block.conf to /opt/infrastructure/Caddyfile
-# 5. podman exec devbox-caddy caddy validate --config /etc/caddy/Caddyfile
-# 6. restart the ingress per docs/affine-selfhost.md ("Restart the ingress")
+# 1. append docs/prefect-applied/caddyfile-block.conf to /opt/infrastructure/Caddyfile
+#    (auth-free by owner decision 2026-12-18; revert notes at the top of this README)
+# 2. podman exec devbox-caddy caddy validate --config /etc/caddy/Caddyfile
+# 3. podman exec devbox-caddy caddy reload --config /etc/caddy/Caddyfile
 ```
 
 ## Verify (live)
@@ -75,10 +88,7 @@ ln -sfn /run/user/1000/systemd/generator/prefect-server.service ~/.config/system
 podman ps --format '{{.Names}} {{.Status}}' | grep prefect        # Up (healthy)
 curl -s http://127.0.0.1:4200/api/health                           # true
 ls /srv/prefect/prefect.db                                         # SQLite on the volume
-curl -s -o /dev/null -w '%{http_code}\n' http://prefect.joechowhk.internal/                          # 401
-curl -s -o /dev/null -w '%{http_code}\n' -u prefect:WRONG http://prefect.joechowhk.internal/         # 401
-source /opt/infrastructure/prefect-auth.env
-curl -s -o /dev/null -w '%{http_code}\n' -u "$PREFECT_UI_USER:$PREFECT_UI_PASSWORD" http://prefect.joechowhk.internal/  # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://prefect.joechowhk.internal/                          # 200 (no auth)
 PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect work-pool inspect devbox-host | grep status   # READY
 systemctl --user restart prefect-server.service   # container healthy again, pool survives
 systemctl --user restart prefect-worker.service   # worker reconnects, pool READY again
@@ -103,8 +113,7 @@ wants-symlinks bring everything back. One command per line, in order:
 systemctl --user is-active prefect-server.service prefect-worker.service devbox-caddy devbox-cloudflared
 podman ps --format '{{.Names}} {{.Status}}' | grep -E 'prefect|caddy'          # prefect-server Up (healthy)
 curl -s http://127.0.0.1:4200/api/health                                        # true
-source /opt/infrastructure/prefect-auth.env
-curl -s -o /dev/null -w '%{http_code}\n' -u "$PREFECT_UI_USER:$PREFECT_UI_PASSWORD" http://prefect.joechowhk.internal/  # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://prefect.joechowhk.internal/    # 200 (no auth)
 PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect work-pool inspect devbox-host | grep status  # READY
 ```
 
@@ -121,15 +130,11 @@ the socket at startup); the daemon-reexec recipe is the same-day repair.
 
 ## Credential management
 
-- Password: random 18-byte base64 (`openssl rand -base64 18`), user
-  `prefect`. Plaintext lives ONLY in `/opt/infrastructure/prefect-auth.env`
-  (chmod 600). The repo and this README never carry it.
-- Hash: bcrypt, in the caddy data volume snippet only. Rotation: new
-  password → re-run the hash pipe → `podman cp` the snippet again (keep it
-  world-readable in-container) → restart the ingress sequence → update the
-  recovery copy.
-- The import in the vhost block is fail-closed: a missing snippet breaks
-  caddy startup (loudly, by design).
+Removed 2026-12-18 by owner decision — the vhost is auth-free
+(tailnet-only). The former basic-auth material is kept solely for the
+one-line revert described at the top of this README; rotate it if you
+ever re-enable (new password → `caddy hash-password` → `podman cp` the
+snippet → reload caddy → refresh the recovery copy).
 
 ## Known limits / day-2 notes
 
@@ -138,8 +143,10 @@ the socket at startup); the daemon-reexec recipe is the same-day repair.
 - The worker runs `prefect worker start --pool devbox-host` (process pool)
   — flow runs execute as joechk on the host, which is the point (podman
   exec / systemd reach for the nightly chain).
-- UI: plain http (same posture as every .internal vhost except ok/git;
-  basic auth is the access control, per the locked decision).
+- UI: plain http (same posture as every .internal vhost except ok/git);
+  no auth by owner decision 2026-12-18 — tailnet-only is the access
+  control. Enter at `/` and navigate inside the app (direct deep links
+  404 on this build).
 
 ## Nightly chain flow (#146)
 
