@@ -4,10 +4,8 @@
 # bind-mounted from /srv/prefect (box rule: /srv = data).
 # Joins devbox-shared so the caddy vhost resolves prefect-server:4200. The
 # API port is ALSO published on host loopback ONLY (127.0.0.1:4200) for the
-# host-level worker — the Prefect API client cannot authenticate through
-# the vhost's HTTP basic auth (issue AC amended by PM decision), and a
-# loopback bind never exposes the port on a routable interface: the
-# tailnet reaches this server through caddy only.
+# host-level worker — a loopback bind never exposes the port on a routable
+# interface: the tailnet reaches this server through caddy only.
 # Analytics disabled for the LAN-only posture (env name verified against
 # the pinned image: `prefect config view --show-defaults` — it is the only
 # phone-home setting with an endpoint default; the PREFECT_TELEMETRY_* OTLP
@@ -27,6 +25,11 @@ PublishPort=127.0.0.1:4200:4200
 Environment=PREFECT_HOME=/var/lib/prefect
 Environment=PREFECT_SERVER_API_HOST=0.0.0.0
 Environment=PREFECT_SERVER_ANALYTICS_ENABLED=false
+# The UI otherwise builds its API base from PREFECT_SERVER_API_HOST and calls
+# http://0.0.0.0:4200 from the browser - unreachable, so the dashboard shows
+# "Unable to connect to Prefect server" while the API itself is fine (found
+# live 2026-12-18 during #146 validation). Point the UI at the public vhost.
+Environment=PREFECT_UI_API_URL=http://prefect.joechowhk.internal/api
 Exec=prefect server start
 HealthCmd=python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:4200/api/health\")"
 HealthInterval=30s
