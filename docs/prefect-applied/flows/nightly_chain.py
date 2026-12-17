@@ -393,7 +393,11 @@ def summaries_step(chain_start: datetime, mode: str) -> str:
 
 @task(
     name="project-assistant",
-    retries=2,
+    # The runner supervises its own attempts internally (3 x 45 min);
+    # step-level retries would each re-run the whole supervision (worst
+    # ~9 h). A failed night is surfaced for the next 00:30 run instead
+    # (owner-confirmed 2026-12-18, after the shiny-mamba night).
+    retries=0,
     retry_delay_seconds=300,
     timeout_seconds=PROJECT_ASSISTANT_TIMEOUT_SECONDS + 600,
 )
