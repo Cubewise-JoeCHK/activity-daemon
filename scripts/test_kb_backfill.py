@@ -196,6 +196,42 @@ class RenderMeetingDocTest(unittest.TestCase):
         self.assertIn("（財務細節略）", content)
 
 
+class JoeMatcherTest(unittest.TestCase):
+    def _message(self, sender_id=None, sender_name=None, mentions=None, body="hello"):
+        message = {"body": {"content": body}}
+        if sender_id or sender_name:
+            message["from"] = {"user": {"id": sender_id, "displayName": sender_name}}
+        if mentions:
+            message["mentions"] = mentions
+        return message
+
+    def test_from_joe_by_id(self):
+        self.assertEqual(kb.joe_message_match(self._message(sender_id=kb.JOE_USER_ID)), "from")
+
+    def test_from_joe_by_display_name(self):
+        self.assertEqual(kb.joe_message_match(self._message(sender_name="Joe Chow")), "from")
+
+    def test_mention_by_id(self):
+        mentions = [{"mentioned": {"user": {"id": kb.JOE_USER_ID}}}]
+        self.assertEqual(kb.joe_message_match(self._message(mentions=mentions)), "mention")
+
+    def test_addressed_by_name_in_body(self):
+        self.assertEqual(kb.joe_message_match(self._message(body="<p>Joe, please check</p>")), "addressed")
+
+    def test_other_people_do_not_match(self):
+        message = self._message(
+            sender_id="70329a2f-3359-49e8-b234-bfca4d125026",
+            sender_name="Tat Seng Wong",
+            body="<p>Josephine is on leave</p>",
+        )
+        self.assertIsNone(kb.joe_message_match(message))
+
+    def test_chat_qualifies(self):
+        document = {"data": [self._message(sender_id=kb.JOE_USER_ID)]}
+        self.assertTrue(kb.chat_qualifies(document))
+        self.assertFalse(kb.chat_qualifies({"data": [self._message()]}))
+
+
 class RenderChatDocTest(unittest.TestCase):
     PROJECT_MAP = {
         "A660P001": "A660P001 - MIXUE - 管报1期",
@@ -204,10 +240,13 @@ class RenderChatDocTest(unittest.TestCase):
         "C488P032": "C488P032 - SLIM - Enhancement 2026",
     }
 
-    def _chat_file(self, tmp, chat_id, topic):
+    def _chat_file(self, tmp, chat_id, topic, joe_message=True):
         path = os.path.join(tmp, f"chat-{chat_id}.json")
+        data = []
+        if joe_message:
+            data.append({"from": {"user": {"id": kb.JOE_USER_ID, "displayName": "Joe Chow"}}, "body": {"content": "<p>好的</p>"}})
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump({"chatid": chat_id, "topic": topic, "date": "2026-12-08", "data": []}, handle)
+            json.dump({"chatid": chat_id, "topic": topic, "date": "2026-12-08", "data": data}, handle)
         return path
 
     def test_mixed_day_needs_review(self):
@@ -252,6 +291,26 @@ class RenderChatDocTest(unittest.TestCase):
             _guess, _review, content = kb.render_chat_doc("2026-12-08", files, [], self.PROJECT_MAP)
         self.assertIn(kb.REVIEW_PLACEHOLDER, content)
         self.assertIn("needs_review: true", content)
+
+    def test_non_joe_chats_are_dropped_from_doc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [
+                self._chat_file(tmp, "c1", "[蜜雪] 交接", joe_message=True),
+                self._chat_file(tmp, "c2", "其他同事的話題", joe_message=False),
+            ]
+            items = [{"chatid": "c1", "主題": "我回覆了交接安排", "專案代碼": "A660P001", "專案信心": 0.9, "候選": []}]
+            _guess, _review, content = kb.render_chat_doc("2026-12-08", files, items, self.PROJECT_MAP)
+        self.assertIn("共 1 個與我相關的聊天，已略過 1 個與我無關的對話", content)
+        self.assertNotIn("其他同事的話題", content)
+        self.assertIn("我回覆了交接安排", content)
+
+    def test_all_joe_chats_no_dropped_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [self._chat_file(tmp, "c1", "[蜜雪] 交接", joe_message=True)]
+            items = [{"chatid": "c1", "主題": "我回覆了交接安排", "專案代碼": "A660P001", "專案信心": 0.9, "候選": []}]
+            _guess, _review, content = kb.render_chat_doc("2026-12-08", files, items, self.PROJECT_MAP)
+        self.assertIn("共 1 個與我相關的聊天）", content)
+        self.assertNotIn("已略過", content)
 
 
 class SweepPatternsTest(unittest.TestCase):

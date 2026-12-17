@@ -71,6 +71,9 @@ LLM_TIMEOUT_SECONDS = 900
 LLM_MAX_TOKENS = 16384
 LLM_ATTEMPTS = 3
 BRAIN_ATTEMPTS = 3
+JOE_USER_ID = "f4380c91-2618-4250-84d3-528a39d22400"
+JOE_DISPLAY_NAME = "Joe Chow"
+JOE_ADDRESS_RE = re.compile(r"\bJoe\b")
 INTERNAL_CODE = "C000P000"
 REVIEW_PLACEHOLDER = "（摘要未產出，需人工檢視）"
 FINANCIAL_OMITTED = "（財務細節略）"
@@ -127,8 +130,6 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="Render documents and print previews; write nothing.")
     parser.add_argument("--insecure", action="store_true", help="Skip TLS verification (Caddy internal CA on the brain vhost).")
     args = parser.parse_args(argv)
-    if args.rewrite and not args.only:
-        parser.error("--rewrite requires --only (rewrites are targeted at one document)")
     return args
 
 
@@ -342,10 +343,10 @@ def build_meeting_prompt(transcript_text, project_pairs):
 
 def build_chat_prompt(day_payload, project_pairs):
     codes_block = "\n".join(f"- {full}" for _code, full in project_pairs)
-    return f"""以下是某一天多個 Teams 聊天的訊息。請為每個聊天產生一行繁體中文主題摘要。
+    return f"""以下是某一天多個 Teams 聊天的訊息（每個聊天都與我 Joe Chow 相關）。請為每個聊天產生一行繁體中文摘要。
 輸出一個 JSON 陣列，每個聊天一個元素，欄位：
 - "chatid": 原封不動回填聊天標頭的 chatid
-- "主題": 一句話摘要該聊天當天討論的內容；純寒暄就直說（例如「日常寒暄，無工作事項」）
+- "主題": 以第一人稱「我」的角度寫一句話——別人問了我什麼、我回覆或承諾了什麼、或影響我工作的決定；不是整段對話的中性摘要。純寒暄就直說（例如「同事寒暄，與工作無關」）
 - "專案代碼"、"專案信心"、"專案原因"、"候選": 按下方規則為該聊天判斷
 
 {PROJECT_CODES_PROMPT}
@@ -355,6 +356,45 @@ def build_chat_prompt(day_payload, project_pairs):
 
 聊天資料（過長時已截斷）：
 {day_payload}"""
+
+
+def joe_message_match(message):
+    """Classify one message's Joe involvement: from / mention / addressed / None."""
+    if not isinstance(message, dict):
+        return None
+    sender = (message.get("from") or {}).get("user") or {}
+    if sender.get("id") == JOE_USER_ID or sender.get("displayName") == JOE_DISPLAY_NAME:
+        return "from"
+    for mention in message.get("mentions") or []:
+        mentioned = (mention.get("mentioned") or {}).get("user") or {}
+        if mentioned.get("id") == JOE_USER_ID or mentioned.get("displayName") == JOE_DISPLAY_NAME:
+            return "mention"
+    text = strip_html((message.get("body") or {}).get("content"))
+    if JOE_ADDRESS_RE.search(text):
+        return "addressed"
+    return None
+
+
+def chat_qualifies(document):
+    """True when Joe sent, was mentioned in, or was addressed in the capture."""
+    for message in document.get("data") or []:
+        if joe_message_match(message):
+            return True
+    return False
+
+
+def filter_qualifying_chats(chat_files):
+    """Split chat files into (qualifying, dropped) by the Joe-involvement rule."""
+    qualifying = []
+    dropped = 0
+    for path in chat_files:
+        with open(path, encoding="utf-8") as chat_file:
+            document = json.load(chat_file)
+        if chat_qualifies(document):
+            qualifying.append(path)
+        else:
+            dropped += 1
+    return qualifying, dropped
 
 
 def build_day_payload(date, chat_files):
@@ -467,8 +507,10 @@ def render_meeting_doc(timestamp, analysis, project_map, audio_paths, transcript
 
 
 def render_chat_doc(date, chat_files, reply_items, project_map):
-    """Render one chat-day document: one row per chat with a one-line topic."""
+    """Render one chat-day document: one Joe-centric row per qualifying chat."""
     known_codes = list(project_map)
+    qualifying, dropped = filter_qualifying_chats(chat_files)
+    chat_files = qualifying
     by_chat_id = {}
     for item in reply_items:
         if isinstance(item, dict) and item.get("chatid"):
@@ -544,7 +586,9 @@ def render_chat_doc(date, chat_files, reply_items, project_map):
     body = (
         f"# Teams 聊天摘要 — {date}\n\n"
         f"{code_line} ｜ **歸檔信心**：{doc_confidence:.2f}\n"
-        f"- **來源**：`media/chats/{date.replace('-', '/')}`（共 {len(chat_files)} 個聊天）\n\n"
+        f"- **來源**：`media/chats/{date.replace('-', '/')}`（共 {len(chat_files)} 個與我相關的聊天"
+        + (f"，已略過 {dropped} 個與我無關的對話" if dropped else "")
+        + "）\n\n"
         "| 聊天 | 當日主題 | 專案判斷 | 信心 |\n"
         "|---|---|---|---|\n"
         + "\n".join(rows)
@@ -636,6 +680,21 @@ class Brain:
         if status != 200:
             raise RuntimeError(f"read {brain_path} failed: HTTP {status} {json.dumps(body, ensure_ascii=False)[:300]}")
         return body.get("document") or {}, body.get("etag") or "", body.get("content") or ""
+
+    def trash_document(self, brain_path):
+        """Move one document to the brain trash (soft delete, recoverable)."""
+        status, body = self._request(
+            "get",
+            f"/v1/brains/{self.brain_id}/documents/lookup?path={urllib.parse.quote(brain_path, safe='')}",
+        )
+        if status == 404:
+            return "absent"
+        if status != 200:
+            raise RuntimeError(f"lookup {brain_path} failed: HTTP {status}")
+        status, deleted = self._request("delete", f"/v1/brains/{self.brain_id}/documents/{body['id']}")
+        if status != 200:
+            raise RuntimeError(f"trash {brain_path} failed: HTTP {status} {json.dumps(deleted, ensure_ascii=False)[:300]}")
+        return "trashed"
 
     def replace_document(self, brain_path, content, summary):
         """Replace one document's content through the versioned write API."""
@@ -745,7 +804,7 @@ def publish_meetings(args, brain, project_pairs):
 
 
 def publish_chats(args, brain, project_pairs):
-    """Summarize and publish one document per chat capture day."""
+    """Summarize and publish one document per chat day with Joe involvement."""
     project_map = {code: full for code, full in project_pairs}
     days = find_chat_days(args.media_dir)
     if args.only:
@@ -754,13 +813,28 @@ def publish_chats(args, brain, project_pairs):
             raise SystemExit(f"no chat day matches --only {args.only}")
     if args.limit is not None:
         days = dict(list(days.items())[: args.limit])
-    print(f"{len(days)} chat day(s) to summarize (model {args.model})", flush=True)
+    print(f"{len(days)} chat day(s) to summarize (model {args.model}, Joe-centric)", flush=True)
     failures = []
-    published = {"created": 0, "exists": 0, "replaced": 0, "skipped_dry": 0}
+    published = {"created": 0, "exists": 0, "replaced": 0, "trashed": 0, "no_joe": 0, "skipped_dry": 0}
+    dropped_total = 0
     for index, (date, chat_files) in enumerate(days.items(), start=1):
         brain_path = chat_doc_path(date)
-        print(f"[{index}/{len(days)}] {date} ({len(chat_files)} chats) -> {brain_path}", flush=True)
         try:
+            qualifying, dropped = filter_qualifying_chats(chat_files)
+            dropped_total += dropped
+            print(
+                f"[{index}/{len(days)}] {date} ({len(qualifying)} Joe chats, {dropped} skipped) -> {brain_path}",
+                flush=True,
+            )
+            if not qualifying:
+                if not args.dry_run:
+                    outcome = brain.trash_document(brain_path)
+                    published[outcome] = published.get(outcome, 0) + 1
+                    print(f"  no Joe chats: {outcome}", flush=True)
+                else:
+                    published["no_joe"] += 1
+                    print("  no Joe chats: no doc (dry-run)", flush=True)
+                continue
             exists = False
             if not args.dry_run:
                 exists = brain.document_exists(brain_path)
@@ -768,7 +842,7 @@ def publish_chats(args, brain, project_pairs):
                     print("  exists, skipped", flush=True)
                     published["exists"] += 1
                     continue
-            payload = build_day_payload(date, chat_files)
+            payload = build_day_payload(date, qualifying)
             prompt = build_chat_prompt(payload, project_pairs)
             reply = llm_complete(args.lemonade_url, args.model, SYSTEM_PROMPT, prompt)
             reply_items = extract_json(reply, expect_list=True)
@@ -791,6 +865,7 @@ def publish_chats(args, brain, project_pairs):
             print(f"  FAILED {date}: {error}", flush=True)
             failures.append(date)
             continue
+    print(f"chats dropped (no Joe involvement): {dropped_total}", flush=True)
     print(f"done: {published}; failures: {len(failures)}", flush=True)
     if failures:
         print("failed days: " + ", ".join(failures), flush=True)
