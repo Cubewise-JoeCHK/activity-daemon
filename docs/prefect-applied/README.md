@@ -140,3 +140,61 @@ the socket at startup); the daemon-reexec recipe is the same-day repair.
   exec / systemd reach for the nightly chain).
 - UI: plain http (same posture as every .internal vhost except ok/git;
   basic auth is the access control, per the locked decision).
+
+## Nightly chain flow (#146)
+
+Deployed 2026-12-18 on top of the layer above: flow `nightly-chain`,
+scheduled **00:30 Asia/Hong_Kong daily**, five legs in order
+(compile check -> chat archive -> knowledge secretary -> summaries ->
+project-assistant). Per-leg trigger/completion wiring, the discovery of
+the summaries leg (no nightly producer exists yet), and the shadow-mode
+rationale live in **`wiring.md`** — read it before touching modes.
+
+| What | Repo copy (canonical) | Deployed path (devbox WSL) |
+| --- | --- | --- |
+| Flow code | `flows/nightly_chain.py` | `/opt/prefect/flows/nightly_chain.py` |
+| Deploy config | `flows/prefect.yaml` | `/opt/prefect/flows/prefect.yaml` |
+| Unit tests | `flows/test_nightly_chain.py` | (run from the repo copy) |
+
+Deployed shadow defaults (cutover is #147, nothing legacy is disabled):
+compile check **verify** (the hub keeps its 00:15 compile), chat archive
+**verify** (waits for the 00:30 timer run), knowledge secretary **verify**
+(watches the 00:45 gateway automation), summaries **skip** (no producer
+wired), project-assistant **trigger** (its timer is already disabled —
+the flow is the only trigger).
+
+### Deploy / update
+
+```bash
+# canonical copy out to the worker's code dir, then deploy
+cp docs/prefect-applied/flows/nightly_chain.py docs/prefect-applied/flows/prefect.yaml /opt/prefect/flows/
+cd /opt/prefect/flows
+PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect --no-prompt deploy --all
+```
+
+### Run / dry-run / inspect
+
+```bash
+# dry run (wiring checks only, no waits, no triggers) - same as pressing
+# "Run" with dry=true in the UI (prefect.joechowhk.internal -> nightly-chain)
+PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect \
+  deployment run nightly-chain/nightly-chain --param '{"dry": true}'
+
+# watch the run (states + logs are in the UI)
+PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect deployment inspect nightly-chain/nightly-chain
+PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect flow-run logs <run-id>
+
+# unit tests (pure decision logic; the worker venv has prefect)
+cd docs/prefect-applied/flows && ~/.local/prefect-venv/bin/python -m unittest test_nightly_chain -v
+
+# drift check
+diff docs/prefect-applied/flows/nightly_chain.py /opt/prefect/flows/nightly_chain.py
+diff docs/prefect-applied/flows/prefect.yaml    /opt/prefect/flows/prefect.yaml
+```
+
+Per-step retries are 2x at 5-min intervals; a final failure aborts the
+chain (no skip-past). The scheduled run's states and logs are the
+watched-live-night surface in the UI. What #147 must flip is listed in
+`wiring.md` (mode table): disable `chat-archiver.timer` before flipping
+chat archive to trigger; wire a summaries producer before enabling that
+leg's verify/trigger.

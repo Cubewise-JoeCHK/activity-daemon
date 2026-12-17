@@ -1,0 +1,34 @@
+# Nightly chain deployment (issue #146). Deployed copy lives in
+# /opt/prefect/flows on the devbox; deploy from that directory with:
+#   PREFECT_API_URL=http://127.0.0.1:4200/api prefect --no-prompt deploy --all
+# The repo copy under docs/prefect-applied/flows/ is canonical (drift check:
+# diff against /opt/prefect/flows/).
+name: nightly-chain
+prefect-version: 3.9.8
+
+build: []
+push: []
+
+pull:
+  - prefect.deployments.steps.set_working_directory:
+      directory: /opt/prefect/flows
+
+deployments:
+  - name: nightly-chain
+    description: >-
+      Nightly chain (shadow phase): compile check -> chat archive -> knowledge
+      secretary -> summaries -> project-assistant. Modes below are the shadow
+      posture from #146; cutover belongs to #147.
+    entrypoint: nightly_chain.py:nightly_chain
+    parameters:
+      dry: false
+      chat_archive_mode: verify
+      knowledge_secretary_mode: verify
+      summaries_mode: skip
+      project_assistant_mode: trigger
+    schedules:
+      - cron: "30 0 * * *"
+        timezone: Asia/Hong_Kong
+        active: true
+    work_pool:
+      name: devbox-host
