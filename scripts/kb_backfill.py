@@ -273,9 +273,15 @@ def extract_json(content, expect_list=False):
 
 
 def llm_complete(base_url, model, system_prompt, user_prompt):
-    """One chat completion through the Lemonade OpenAI-compatible endpoint."""
-    body = json.dumps(
-        {
+    """One chat completion through the Lemonade OpenAI-compatible endpoint.
+
+    When a reasoning-model pass returns an empty ``content`` (the answer
+    landed only inside ``reasoning_content``), the retry disables thinking
+    via ``chat_template_kwargs`` so the JSON answer arrives in ``content``.
+    """
+
+    def build_body(disable_thinking):
+        body = {
             "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -284,13 +290,17 @@ def llm_complete(base_url, model, system_prompt, user_prompt):
             "temperature": 0,
             "max_tokens": LLM_MAX_TOKENS,
         }
-    ).encode("utf-8")
+        if disable_thinking:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        return json.dumps(body).encode("utf-8")
+
     last_error = None
+    disable_thinking = False
     for attempt in range(1, LLM_ATTEMPTS + 1):
         try:
             request = urllib.request.Request(
                 f"{base_url.rstrip('/')}/chat/completions",
-                data=body,
+                data=build_body(disable_thinking),
                 headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(request, timeout=LLM_TIMEOUT_SECONDS) as response:
@@ -298,6 +308,9 @@ def llm_complete(base_url, model, system_prompt, user_prompt):
             choice = payload["choices"][0]["message"]
             content = choice.get("content") or ""
             if not content.strip():
+                if not disable_thinking:
+                    disable_thinking = True
+                    continue
                 raise ValueError(
                     f"empty completion content (finish_reason={payload['choices'][0].get('finish_reason')})"
                 )

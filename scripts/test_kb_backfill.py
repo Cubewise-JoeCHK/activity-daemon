@@ -313,6 +313,44 @@ class RenderChatDocTest(unittest.TestCase):
         self.assertNotIn("已略過", content)
 
 
+class LlmCompleteFallbackTest(unittest.TestCase):
+    def test_empty_content_retries_without_thinking(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        bodies = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                bodies.append(json.loads(self.rfile.read(length)))
+                if len(bodies) == 1:
+                    payload = {"choices": [{"finish_reason": "stop", "message": {"content": "", "reasoning_content": "x"}}]}
+                else:
+                    payload = {"choices": [{"finish_reason": "stop", "message": {"content": "[{\"chatid\": \"c1\"}]"}}]}
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            content = kb.llm_complete(f"http://127.0.0.1:{server.server_port}/v1", "m", "s", "u")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(content, "[{\"chatid\": \"c1\"}]")
+        self.assertNotIn("chat_template_kwargs", bodies[0])
+        self.assertEqual(bodies[1]["chat_template_kwargs"], {"enable_thinking": False})
+
+
 class SweepPatternsTest(unittest.TestCase):
     def _sweep_hits(self, line):
         return [name for name, pattern in kb.SWEEP_RES if pattern.search(line)]
