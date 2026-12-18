@@ -19,7 +19,9 @@ from nightly_chain import (
     chat_day_markers,
     chat_run_verdict,
     drafts_verdict,
+    ks_newest_triggered_run,
     ks_run_verdict,
+    ks_schedule_guard,
     parse_systemd_timestamp,
     summaries_fresh_pages,
     validate_modes,
@@ -126,6 +128,59 @@ class TestKsRunVerdict(unittest.TestCase):
         self.assertEqual(ks_run_verdict({"state": {}}, CHAIN_START), "wait")
 
 
+class TestKsScheduleGuard(unittest.TestCase):
+    def test_passes_when_disabled(self):
+        automation = {"enabled": False, "schedule": {"expr": "45 0 * * *", "tz": "Asia/Hong_Kong"}}
+        self.assertIsNone(ks_schedule_guard(automation))
+
+    def test_refuses_when_enabled(self):
+        automation = {"enabled": True, "schedule": {"expr": "45 0 * * *", "tz": "Asia/Hong_Kong"}}
+        with self.assertRaises(RuntimeError) as context:
+            ks_schedule_guard(automation)
+        self.assertIn("still enabled", str(context.exception))
+        self.assertIn("45 0 * * *", str(context.exception))
+
+    def test_refuses_when_enabled_unknown(self):
+        with self.assertRaises(RuntimeError) as context:
+            ks_schedule_guard({"schedule": {}})
+        self.assertIn("still enabled", str(context.exception))
+
+
+class TestKsNewestTriggeredRun(unittest.TestCase):
+    TRIGGER_MS = int(datetime(2026, 12, 18, 0, 31, 0, tzinfo=HKT).timestamp() * 1000)
+
+    def finished(self, run_at_ms: int, status: str = "ok") -> dict:
+        return {"action": "finished", "runAtMs": run_at_ms, "status": status, "durationMs": 155000}
+
+    def test_none_without_entries(self):
+        self.assertIsNone(ks_newest_triggered_run([], self.TRIGGER_MS))
+
+    def test_none_while_only_stale_runs(self):
+        stale_ms = self.TRIGGER_MS - 86_400_000
+        self.assertIsNone(ks_newest_triggered_run([self.finished(stale_ms)], self.TRIGGER_MS))
+
+    def test_none_while_run_not_finished(self):
+        started = {"action": "started", "runAtMs": self.TRIGGER_MS + 1000}
+        self.assertIsNone(ks_newest_triggered_run([started], self.TRIGGER_MS))
+
+    def test_none_without_run_at_ms(self):
+        entry = {"action": "finished", "status": "ok"}
+        self.assertIsNone(ks_newest_triggered_run([entry], self.TRIGGER_MS))
+
+    def test_returns_new_finished_entry(self):
+        fresh = self.finished(self.TRIGGER_MS + 5000)
+        self.assertEqual(ks_newest_triggered_run([fresh], self.TRIGGER_MS), fresh)
+
+    def test_ignores_stale_and_unfinished_entries(self):
+        stale_ms = self.TRIGGER_MS - 86_400_000
+        fresh = self.finished(self.TRIGGER_MS + 5000, status="error")
+        started = {"action": "started", "runAtMs": self.TRIGGER_MS + 1000}
+        self.assertEqual(
+            ks_newest_triggered_run([started, fresh, self.finished(stale_ms)], self.TRIGGER_MS),
+            fresh,
+        )
+
+
 class TestDraftsVerdict(unittest.TestCase):
     def test_pass_on_fresh_drafts(self):
         now_utc = datetime(2026, 12, 17, 16, 30, 0, tzinfo=timezone.utc)
@@ -213,9 +268,8 @@ class TestValidateModes(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_modes("bogus", "verify", "skip", "trigger")
 
-    def test_ks_trigger_rejected(self):
-        with self.assertRaises(ValueError):
-            validate_modes("verify", "trigger", "skip", "trigger")
+    def test_ks_trigger_is_valid(self):
+        validate_modes("verify", "trigger", "skip", "trigger")
 
     def test_pa_verify_rejected(self):
         with self.assertRaises(ValueError):

@@ -47,7 +47,7 @@ secretary -> summaries -> project-assistant.
   chat-archiver.service` - the flow refuses when the timer is still
   enabled, so the cutover cannot double-run the night.
 
-## 3. Knowledge secretary (verify only)
+## 3. Knowledge secretary (verify or trigger)
 
 - **Producer (legacy, stays)**: openclaw-gateway automation
   `edcfd0b7-64ac-4d2f-b010-73f659f484df` ("Knowledge Secretary daily
@@ -65,11 +65,27 @@ secretary -> summaries -> project-assistant.
   `lastRunStatus=ok` AND `lastRunAtMs` fresh (>= chain start minus
   10-min grace) AND `updatedAtMs >= lastRunAtMs` (the status reflects
   THIS run). Poll every 60 s, 60-min budget.
-- **Trigger mode: NOT AVAILABLE** - the gateway CLI (`automations
-  add/disable/edit/enable/get/list/rm`) exposes no manual-run subcommand.
-  If #147 wants the flow to trigger this leg, it needs a new invocation
-  path (gateway API/token or a wrapper); until then this leg can only
-  stay self-scheduled with the flow verifying it.
+- **Trigger mode** (built in #151; deployed default stays `verify` until
+  #147's cutover): the gateway CLI DOES have a manual run -
+  `automations run <id>` ("Run an automation now (debug)"), correcting the
+  earlier note here that claimed no manual-run subcommand exists (probe
+  2026-12-18, `automations --help` lists `run` and `runs`). The flow
+  enqueues with `podman exec openclaw-gateway node dist/index.js
+  automations run edcfd0b7-...` (no `--wait`, fire-and-forget) and then
+  polls `automations runs --id edcfd0b7-... --limit 10` for a new
+  `action:"finished"` entry whose `runAtMs` (epoch ms of run START) is >=
+  the moment the trigger was requested. Entry `status=ok` passes;
+  `error`/`skipped` fails the step. Poll every 60 s, 60-min budget. History
+  entries also carry `completionStatus` (`succeeded`/`failed`),
+  `durationMs`, `error`; entries are newest-first. The gateway enforces
+  its own ~10-min execution cap on the turn (observed 2026-12-17: a run
+  recorded `status=error`, "cron: job execution timed out", after
+  `durationMs≈600000`), so any manual run settles well inside the budget.
+- **No-double-run guard**: the flow refuses to trigger while the
+  automation is still `enabled: true` - the gateway's own 00:45 cron
+  would fire the same night and the KS would run twice. Same pattern as
+  the chat-archiver timer guard. Disabling the automation is #147's
+  cutover step (before flipping this leg to `trigger`).
 
 ## 4. Meeting/conversation summaries (skip at deploy; verify wired for #147)
 
@@ -152,11 +168,11 @@ producer exists. `trigger` mode raises with a pointer to this file.
 | --- | --- | --- | --- |
 | compile check | verify (always) | verify | unchanged (hub keeps the compile) |
 | chat archive | verify / trigger / skip | verify | trigger (disable the timer FIRST - the flow refuses otherwise) |
-| knowledge secretary | verify / skip | verify | unchanged unless a trigger path is built (CLI has none) |
+| knowledge secretary | verify / trigger / skip | verify | trigger (disable the automation FIRST - the flow refuses otherwise) |
 | summaries | verify / skip | skip | verify or trigger once a producer is wired |
 | project-assistant | trigger / skip | trigger | unchanged |
 
 Dry run (`dry: true` from the UI or CLI) checks the wiring of all five
-legs (endpoint shape, timer/unit state, automation JSON, brain section,
-runner + disabled timer) and reports the last legacy outcomes - no waits,
-no triggers.
+legs (endpoint shape, timer/unit state, automation JSON + run history,
+brain section, runner + disabled timer) and reports the last legacy
+outcomes - no waits, no triggers.

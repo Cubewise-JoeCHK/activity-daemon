@@ -4,7 +4,7 @@ Runs the five nightly legs in order as thin shell steps on the host worker:
 
 1. compile check        poll GET /api/timesheet/draft until yesterday's drafts exist
 2. chat archive         chat-archiver systemd unit (verify or trigger)
-3. knowledge secretary  openclaw-gateway automation edcfd0b7 (verify only)
+3. knowledge secretary  openclaw-gateway automation edcfd0b7 (verify or trigger)
 4. summaries            brain pages under "Meeting & Conversation" (verify or skip)
 5. project-assistant    ~/.local/bin/project-assistant-daily.sh live (trigger)
 
@@ -187,6 +187,98 @@ def fetch_ks_automation() -> dict:
     return json.loads(result.stdout)
 
 
+def fetch_ks_run_history() -> list[dict]:
+    result = run_command(
+        [
+            "podman",
+            "exec",
+            GATEWAY_CONTAINER,
+            "node",
+            "dist/index.js",
+            "automations",
+            "runs",
+            "--id",
+            KS_AUTOMATION_ID,
+            "--limit",
+            "10",
+            "--sort",
+            "desc",
+        ],
+        timeout_seconds=60,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"automations runs failed: {result.stderr.strip()}")
+    return json.loads(result.stdout).get("entries", [])
+
+
+def ks_schedule_guard(automation: dict) -> None:
+    if automation.get("enabled") is False:
+        return
+    schedule = automation.get("schedule") or {}
+    raise RuntimeError(
+        f"knowledge secretary automation {KS_AUTOMATION_ID} is still enabled "
+        f"(cron {schedule.get('expr', 'unknown')} in {schedule.get('tz', 'unknown')}) - "
+        "disabling it is issue #147; trigger mode would duplicate tonight's run"
+    )
+
+
+def ks_newest_triggered_run(entries: list[dict], trigger_ms: int) -> dict | None:
+    for entry in entries:
+        if entry.get("action") != "finished":
+            continue
+        run_at_ms = entry.get("runAtMs")
+        if isinstance(run_at_ms, (int, float)) and run_at_ms >= trigger_ms:
+            return entry
+    return None
+
+
+def trigger_and_wait_for_ks(logger) -> str:
+    ks_schedule_guard(fetch_ks_automation())
+    trigger_ms = int(time.time() * 1000)
+    queued = run_command(
+        [
+            "podman",
+            "exec",
+            GATEWAY_CONTAINER,
+            "node",
+            "dist/index.js",
+            "automations",
+            "run",
+            KS_AUTOMATION_ID,
+        ],
+        timeout_seconds=60,
+    )
+    if queued.returncode != 0:
+        raise RuntimeError(f"automations run failed: {queued.stderr.strip()}")
+    logger.info(
+        "knowledge secretary run requested (automations run exit=0, output=%s)",
+        queued.stdout.strip()[:500],
+    )
+    budget_end = time.monotonic() + VERIFY_WAIT_BUDGET_SECONDS
+    while True:
+        finished = ks_newest_triggered_run(fetch_ks_run_history(), trigger_ms)
+        if finished is None:
+            logger.info("knowledge secretary manual run not yet finished in run history")
+        elif finished.get("status") == "ok":
+            return (
+                "knowledge secretary manual run ok "
+                f"(durationMs={finished.get('durationMs')})"
+            )
+        else:
+            raise RuntimeError(
+                "knowledge secretary manual run finished with "
+                f"status={finished.get('status')!r} "
+                f"completionStatus={finished.get('completionStatus')!r} "
+                f"error={finished.get('error')!r}"
+            )
+        if time.monotonic() >= budget_end:
+            raise RuntimeError(
+                f"knowledge secretary manual run produced no finished history entry "
+                f"within {VERIFY_WAIT_BUDGET_SECONDS // 60} minutes"
+            )
+        time.sleep(VERIFY_POLL_INTERVAL_SECONDS)
+
+
 def validate_modes(
     chat_archive_mode: str,
     knowledge_secretary_mode: str,
@@ -195,7 +287,7 @@ def validate_modes(
 ) -> None:
     allowed_by_name = {
         "chat_archive_mode": {VERIFY, TRIGGER, SKIP},
-        "knowledge_secretary_mode": {VERIFY, SKIP},
+        "knowledge_secretary_mode": {VERIFY, TRIGGER, SKIP},
         "summaries_mode": {VERIFY, SKIP},
         "project_assistant_mode": {TRIGGER, SKIP},
     }
@@ -316,11 +408,7 @@ def knowledge_secretary_step(chain_start: datetime, mode: str) -> str:
         logger.info("knowledge secretary skipped by configuration")
         return "skipped"
     if mode == TRIGGER:
-        raise RuntimeError(
-            "the gateway CLI exposes no manual-run subcommand for automations, so the "
-            "knowledge secretary cannot be triggered from the flow "
-            "(docs/prefect-applied/wiring.md, issue #147)"
-        )
+        return trigger_and_wait_for_ks(logger)
     budget_end = time.monotonic() + VERIFY_WAIT_BUDGET_SECONDS
     while True:
         automation = fetch_ks_automation()
@@ -479,13 +567,19 @@ def run_wiring_checks() -> str:
     try:
         automation = fetch_ks_automation()
         state = automation.get("state", {})
+        history = fetch_ks_run_history()
+        newest = history[0] if history else {}
         logger.info(
-            "[ks] enabled=%s schedule=%s %s lastRunStatus=%s lastDurationMs=%s",
+            "[ks] enabled=%s schedule=%s %s lastRunStatus=%s lastDurationMs=%s "
+            "newest history entry: action=%s status=%s runAtIso=%s",
             automation.get("enabled"),
             automation.get("schedule", {}).get("expr"),
             automation.get("schedule", {}).get("tz"),
             state.get("lastRunStatus"),
             state.get("lastDurationMs"),
+            newest.get("action"),
+            newest.get("status"),
+            newest.get("runAtIso"),
         )
     except Exception as error:
         failures.append(f"ks: {error}")
