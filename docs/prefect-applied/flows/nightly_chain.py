@@ -5,15 +5,16 @@ Runs the five nightly legs in order as thin shell steps on the host worker:
 1. compile check        poll GET /api/timesheet/draft until yesterday's drafts exist
 2. chat archive         chat-archiver systemd unit (verify or trigger)
 3. knowledge secretary  openclaw-gateway automation edcfd0b7 (verify or trigger)
-4. summaries            brain pages under "Meeting & Conversation" (verify or skip)
+4. summaries            ~/.local/bin/summaries_daily.py (verify, trigger or skip)
 5. project-assistant    ~/.local/bin/project-assistant-daily.sh live (trigger)
 
 Step modes: "verify" waits for the legacy trigger's own run that night and
 checks its outcome, "trigger" invokes the leg from the flow (cutover -
 issue #147), "skip" records an explicit configuration skip. The deployed
 defaults are the shadow posture: verify where a legacy trigger stays in
-place, skip where no producer is wired yet, trigger only for
-project-assistant whose legacy timer is already disabled. Wiring details:
+place, trigger for project-assistant whose legacy timer is already
+disabled, skip for summaries - the producer is wired (issue #150) but the
+leg stays off until a manual backfill succeeds. Wiring details:
 docs/prefect-applied/wiring.md.
 """
 
@@ -54,6 +55,9 @@ KS_AUTOMATION_ID = "edcfd0b7-64ac-4d2f-b010-73f659f484df"
 
 BRAIN_DIR = Path("/srv/openknowledge/brain")
 SUMMARIES_SECTION = "Meeting & Conversation"
+
+SUMMARIES_PRODUCER = Path.home() / ".local" / "bin" / "summaries_daily.py"
+SUMMARIES_TRIGGER_TIMEOUT_SECONDS = 2 * 60 * 60
 
 PROJECT_ASSISTANT_RUNNER = Path.home() / ".local" / "bin" / "project-assistant-daily.sh"
 PROJECT_ASSISTANT_TIMEOUT_SECONDS = 3 * 60 * 60
@@ -288,7 +292,7 @@ def validate_modes(
     allowed_by_name = {
         "chat_archive_mode": {VERIFY, TRIGGER, SKIP},
         "knowledge_secretary_mode": {VERIFY, TRIGGER, SKIP},
-        "summaries_mode": {VERIFY, SKIP},
+        "summaries_mode": {VERIFY, TRIGGER, SKIP},
         "project_assistant_mode": {TRIGGER, SKIP},
     }
     modes_by_name = {
@@ -439,21 +443,36 @@ def knowledge_secretary_step(chain_start: datetime, mode: str) -> str:
     name="summaries",
     retries=2,
     retry_delay_seconds=300,
-    timeout_seconds=VERIFY_WAIT_BUDGET_SECONDS + 600,
+    # Verify mode polls within VERIFY_WAIT_BUDGET; trigger mode runs the
+    # producer script whose own internal deadline stays inside the cap.
+    timeout_seconds=max(VERIFY_WAIT_BUDGET_SECONDS, SUMMARIES_TRIGGER_TIMEOUT_SECONDS) + 600,
 )
 def summaries_step(chain_start: datetime, mode: str) -> str:
     logger = get_run_logger()
     if mode == SKIP:
         logger.info(
-            "summaries skipped by configuration: no nightly producer is wired yet "
-            "(docs/prefect-applied/wiring.md, issue #147)"
+            "summaries skipped by configuration: producer is wired (issue #150) "
+            "but the leg stays off until the manual backfill succeeds "
+            "(docs/prefect-applied/wiring.md)"
         )
         return "skipped"
     if mode == TRIGGER:
-        raise RuntimeError(
-            "no trigger wiring exists for the summaries leg "
-            "(docs/prefect-applied/wiring.md, issue #147)"
+        if not SUMMARIES_PRODUCER.is_file():
+            raise RuntimeError(f"summaries producer missing: {SUMMARIES_PRODUCER}")
+        logger.info("running summaries producer %s", SUMMARIES_PRODUCER)
+        result = run_command(
+            [str(SUMMARIES_PRODUCER)],
+            timeout_seconds=SUMMARIES_TRIGGER_TIMEOUT_SECONDS,
         )
+        logger.info("summaries_daily.py exit=%s", result.returncode)
+        if result.returncode == 0:
+            return "summaries producer completed the day's plan"
+        detail = (result.stderr or result.stdout).strip()[-2000:]
+        if result.returncode == 3:
+            raise RuntimeError(f"summaries producer left turns unfinished (exit 3): {detail}")
+        if result.returncode == 4:
+            raise RuntimeError(f"summaries producer reported a failure (exit 4): {detail}")
+        raise RuntimeError(f"summaries_daily.py exited {result.returncode}: {detail}")
     section_dir = BRAIN_DIR / SUMMARIES_SECTION
     if not section_dir.is_dir():
         raise RuntimeError(f"brain section missing: {section_dir}")
@@ -587,9 +606,12 @@ def run_wiring_checks() -> str:
     section_dir = BRAIN_DIR / SUMMARIES_SECTION
     if section_dir.is_dir():
         fresh = summaries_fresh_pages(section_dir, hkt_now() - timedelta(minutes=1440))
+        producer_state = "present" if SUMMARIES_PRODUCER.is_file() else "missing"
         logger.info(
-            "[summaries] section exists with recent activity: %d files touched in the last 24h; "
-            "no nightly producer is wired yet (see docs/prefect-applied/wiring.md)",
+            "[summaries] section exists; producer %s (%s); leg deployed default: skip "
+            "(%d files touched in the last 24h; see docs/prefect-applied/wiring.md)",
+            producer_state,
+            SUMMARIES_PRODUCER,
             len(fresh),
         )
     else:

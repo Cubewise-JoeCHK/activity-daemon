@@ -122,16 +122,42 @@ trigger to shadow and nothing to verify on a normal night. Evidence
   (only for days that had meetings).
 - Who drove the agent at 06:00/12:29 is owner-side knowledge (interactive
   sessions; no automation record exists). **The owner confirms intent for
-  the nightly cadence; #147 wires the producer** (candidates: an
-  openclaw-gateway automation that runs the transcriber + summarizer, or
-  a scripted summarizer called from the flow's trigger mode).
+  the nightly cadence; #150 wires the producer** (a scripted summarizer
+  called from the flow's trigger mode - see below); **#147 flips the
+  mode** after a manual backfill succeeds.
 
-**Flow behaviour until #147**: deployed default `skip` - the step logs an
+**Producer (wired by #150)**: `scripts/summaries_daily.py`, deployed to
+`~/.local/bin/summaries_daily.py` on the host (same pattern as the
+project-assistant runner). For the target day (default yesterday HKT)
+plus a 2-day lookback it plans deterministically from the archives:
+
+- a meeting with a transcript gets a summary page written by one
+  supervised opencode turn in the openknowledge container (inputs staged
+  under `/brain/.summaries-inbox/<day>/`, page adopted only after a
+  frontmatter validation pass);
+- a meeting whose transcript is missing gets an honest「無逐字稿」
+  placeholder page written by the script itself (frontmatter
+  `transcript_pending: true`) and is upgraded automatically once the
+  transcript appears - never fabricated content;
+- a chat day with archives gets its daily page the same agent way, from
+  script-built message digests.
+
+Idempotent: existing valid pages are never rewritten, so rerunning the
+same day duplicates nothing. Exit 0 = plan complete, 3 = turns
+unfinished, 4 = agent stopped; logs under `~/.local/state/summaries/`.
+The transcription upstream stays hand-run
+(`scripts/transcribe_meetings.py`); until it covers a meeting, the
+placeholder stands in for the summary.
+
+**Flow behaviour**: deployed default stays `skip` - the step logs an
 explicit configuration skip pointing here, so the nightly chain stays
-green and project-assistant still runs. `verify` mode is implemented and
-ready: it waits (60-min budget, 60 s poll) for any file under the section
-modified after chain start and fails - honestly, every night - until a
-producer exists. `trigger` mode raises with a pointer to this file.
+green and project-assistant still runs. `trigger` mode now runs the
+producer (issue #150); `verify` mode waits (60-min budget, 60 s poll)
+for any file under the section modified after chain start. Cutover per
+AC3: after a manual backfill of one day succeeds
+(`~/.local/bin/summaries_daily.py 2026-12-16`), flip the deployed
+default to `trigger` (or `verify`) - that flip and the 7-OK-night
+accumulation belong to #147.
 
 ## 5. Project-assistant (trigger from day one)
 
@@ -169,7 +195,7 @@ producer exists. `trigger` mode raises with a pointer to this file.
 | compile check | verify (always) | verify | unchanged (hub keeps the compile) |
 | chat archive | verify / trigger / skip | verify | trigger (disable the timer FIRST - the flow refuses otherwise) |
 | knowledge secretary | verify / trigger / skip | verify | trigger (disable the automation FIRST - the flow refuses otherwise) |
-| summaries | verify / skip | skip | verify or trigger once a producer is wired |
+| summaries | verify / trigger / skip | skip | producer wired by #150; #147 flips to trigger (or verify) after a manual backfill succeeds |
 | project-assistant | trigger / skip | trigger | unchanged |
 
 Dry run (`dry: true` from the UI or CLI) checks the wiring of all five

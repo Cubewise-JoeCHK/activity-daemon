@@ -264,6 +264,9 @@ class TestValidateModes(unittest.TestCase):
     def test_chat_trigger_is_valid(self):
         validate_modes("trigger", "verify", "skip", "trigger")
 
+    def test_summaries_trigger_is_valid(self):
+        validate_modes("verify", "verify", "trigger", "trigger")
+
     def test_unknown_mode_rejected(self):
         with self.assertRaises(ValueError):
             validate_modes("bogus", "verify", "skip", "trigger")
