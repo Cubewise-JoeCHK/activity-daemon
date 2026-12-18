@@ -201,6 +201,8 @@ def fetch_ks_run_history() -> list[dict]:
             KS_AUTOMATION_ID,
             "--limit",
             "10",
+            "--sort",
+            "desc",
         ],
         timeout_seconds=60,
     )
