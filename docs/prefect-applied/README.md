@@ -153,8 +153,8 @@ snippet → reload caddy → refresh the recovery copy).
 Deployed 2026-12-18 on top of the layer above: flow `nightly-chain`,
 scheduled **00:30 Asia/Hong_Kong daily**, five legs in order
 (compile check -> chat archive -> knowledge secretary -> summaries ->
-project-assistant). Per-leg trigger/completion wiring, the discovery of
-the summaries leg (no nightly producer exists yet), and the shadow-mode
+project-assistant). Per-leg trigger/completion wiring, the summaries
+producer (wired by #150, leg still off), and the shadow-mode
 rationale live in **`wiring.md`** — read it before touching modes.
 
 | What | Repo copy (canonical) | Deployed path (devbox WSL) |
@@ -162,13 +162,15 @@ rationale live in **`wiring.md`** — read it before touching modes.
 | Flow code | `flows/nightly_chain.py` | `/opt/prefect/flows/nightly_chain.py` |
 | Deploy config | `flows/prefect.yaml` | `/opt/prefect/flows/prefect.yaml` |
 | Unit tests | `flows/test_nightly_chain.py` | (run from the repo copy) |
+| Summaries producer (#150) | `../../scripts/summaries_daily.py` | `~/.local/bin/summaries_daily.py` |
 
 Deployed shadow defaults (cutover is #147, nothing legacy is disabled):
 compile check **verify** (the hub keeps its 00:15 compile), chat archive
 **verify** (waits for the 00:30 timer run), knowledge secretary **verify**
-(watches the 00:45 gateway automation), summaries **skip** (no producer
-wired), project-assistant **trigger** (its timer is already disabled —
-the flow is the only trigger).
+(watches the 00:45 gateway automation), summaries **skip** (producer
+wired by #150; trigger mode runs it; the leg flips only after a manual
+backfill succeeds), project-assistant **trigger** (its timer is already
+disabled — the flow is the only trigger).
 
 ### Deploy / update
 
@@ -177,6 +179,9 @@ the flow is the only trigger).
 cp docs/prefect-applied/flows/nightly_chain.py docs/prefect-applied/flows/prefect.yaml /opt/prefect/flows/
 cd /opt/prefect/flows
 PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect --no-prompt deploy --all
+
+# summaries producer (host script; copy + executable bit only, no service)
+cp scripts/summaries_daily.py ~/.local/bin/summaries_daily.py && chmod +x ~/.local/bin/summaries_daily.py
 ```
 
 ### Run / dry-run / inspect
@@ -194,14 +199,20 @@ PREFECT_API_URL=http://127.0.0.1:4200/api ~/.local/prefect-venv/bin/prefect flow
 # unit tests (pure decision logic; the worker venv has prefect)
 cd docs/prefect-applied/flows && ~/.local/prefect-venv/bin/python -m unittest test_nightly_chain -v
 
+# summaries producer tests + read-only work plan (stdlib, host python3)
+cd scripts && python3 -m unittest test_summaries_daily -v
+python3 ~/.local/bin/summaries_daily.py --plan
+
 # drift check
 diff docs/prefect-applied/flows/nightly_chain.py /opt/prefect/flows/nightly_chain.py
 diff docs/prefect-applied/flows/prefect.yaml    /opt/prefect/flows/prefect.yaml
+diff scripts/summaries_daily.py                 ~/.local/bin/summaries_daily.py
 ```
 
 Per-step retries are 2x at 5-min intervals; a final failure aborts the
 chain (no skip-past). The scheduled run's states and logs are the
 watched-live-night surface in the UI. What #147 must flip is listed in
 `wiring.md` (mode table): disable `chat-archiver.timer` before flipping
-chat archive to trigger; wire a summaries producer before enabling that
-leg's verify/trigger.
+chat archive to trigger; run one manual summaries backfill (e.g.
+`~/.local/bin/summaries_daily.py 2026-12-16`) before flipping that leg's
+default to trigger.
