@@ -88,6 +88,13 @@
 //!   semantic bundle (issue #128): the day's frame analyses, window
 //!   sessions and meeting transcripts (texts from `media/transcripts/`)
 //!   in one read-only JSON document over the hub-local calendar day.
+//! - `GET  /api/questions` - the Question Cards pending queue (issue #160):
+//!   the brain's `Question/` folder (read-only quadlet mount, resolved via
+//!   `ACTIVITY_QUESTIONS_DIR`) enumerated as `YYYY-MM-DD/*.md` and parsed
+//!   tolerantly (named files, spaces in filenames, clip-less cards) into
+//!   title / 項目 / 來源 / 內文 / 片段 frame links, grouped by day, newest
+//!   first. Nothing is copied into a hub DB - the brain stays the single
+//!   home of the questions.
 //!
 //! All `/api/timesheet` endpoints follow the open `/api` precedent
 //! (issue #44): the hub is single-owner and tailnet-only, so owner-facing
@@ -147,6 +154,7 @@
 //! consumed by the worker, the draft endpoints and the export.
 
 pub mod minio;
+pub mod questions;
 pub mod retention;
 pub mod secretary;
 pub mod timesheet;
@@ -208,6 +216,11 @@ pub struct AppState {
     retention_store: retention::RetentionStore,
     retention: retention::RetentionConfig,
     auth: AuthConfig,
+    /// Question Cards seam (issue #160): the brain's `Question/` folder,
+    /// bind-mounted read-only by the hub quadlet and served by
+    /// `GET /api/questions`. None when unset - the endpoint answers 503
+    /// then, never a fake empty queue.
+    questions_dir: Option<PathBuf>,
     /// When this state was constructed (= hub process start in production);
     /// surfaces as `hub.uptime_s` in the web UI's machine view.
     started_at: Instant,
@@ -330,6 +343,7 @@ impl AppState {
             retention_store: retention::RetentionStore::from_media_dir(&media_dir),
             retention,
             auth,
+            questions_dir: None,
             started_at: Instant::now(),
         })
     }
@@ -340,6 +354,14 @@ impl AppState {
     /// chaining.
     pub fn with_config_path(mut self, config_path: PathBuf) -> AppState {
         self.config_path = Some(config_path);
+        self
+    }
+
+    /// Attach the brain Question/ mount (issue #160): production main
+    /// resolves `ACTIVITY_QUESTIONS_DIR`; tests pass a fixture folder.
+    /// Returns the state for chaining.
+    pub fn with_questions_dir(mut self, questions_dir: Option<PathBuf>) -> AppState {
+        self.questions_dir = questions_dir;
         self
     }
 
@@ -371,6 +393,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(web::web_router())
         .merge(timesheet::timesheet_router())
         .merge(secretary::secretary_router())
+        .merge(questions::questions_router())
         .with_state(state)
 }
 
