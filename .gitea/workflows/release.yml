@@ -1,63 +1,79 @@
 name: Release
 
 # Release pipeline on Gitea Actions (issue #58 - standard-override
-# close-out): the Gitea pull-mirror syncs the v* tag from GitHub and the
-# synced push fires this workflow - GitHub runs no release pipeline, it is
-# only the distribution endpoint. Both binaries build on Gitea runners and
-# each job publishes its asset pair to the GitHub Release for the tag via
+# close-out; Windows leg reworked in issue #155): the Gitea pull-mirror
+# syncs the v* tag from GitHub and the synced push fires this workflow -
+# GitHub runs no release pipeline, it is only the distribution endpoint.
+# Each job publishes its asset pair to the GitHub Release for the tag via
 # gh pinned to GH_HOST=github.com (repo secret GH_RELEASE_PAT, a GitHub PAT
 # with contents:write; it must be configured on the Gitea mirror - secrets
-# never sync). The client auto-updater reads api.github.com
-# releases/latest, so the asset names are part of the updater contract
-# (crates/update) and must stay byte-identical:
-#   activity-daemon-windows-x86_64.exe[.sha256]   <- windows-latest leg
-#   activity-server-linux-x86_64[.sha256]         <- release leg
+# never sync). The client auto-updater reads api.github.com releases/latest,
+# so the asset names are part of the updater contract (crates/update,
+# crates/cli/src/update.rs) and must stay byte-identical:
+#   activity-daemon-windows-x86_64.exe[.sha256]   <- build-windows job
+#   activity-server-linux-x86_64[.sha256]         <- build-server job
+#
+# Windows leg (issue #155): there is no windows-amd64 runner, so the exe no
+# longer builds on a matrix leg - the Linux [release] runner drives an
+# allo-style SSH hop to the Windows build box (cibuild@172.25.160.1, the
+# allo-build/tm1craft-build sibling layout): it bundles the tagged commit,
+# scp's it over with scripts/release/windows-build-hop.sh, and the box-side
+# scripts/release/windows-build.ps1 self-bootstraps rustup with the
+# x86_64-pc-windows-gnu toolchain, builds and smoke-verifies the exe before
+# the hop pulls it back. Fail-closed: an unreachable box or failed smoke
+# fails the release loudly - it is never silently shipped without the exe.
+#
+# Backfill leg (issue #155): workflow_dispatch with the tag input rebuilds a
+# released tag's asset pair and re-uploads it to that tag's GitHub Release
+# (used to backfill v0.3.5, which shipped without the Windows pair). A v*
+# tag push stays the normal release trigger; pushes never go to this mirror
+# (pull mirrors are read-only).
 #
 # Runner prerequisites: the [release] label is the devbox host-mode release
-# runner (the one tm1craft's pipeline already uses); windows-latest needs a
-# Windows runner registered on the Gitea instance with that exact label
-# (git + Rust/MSVC toolchain + gh - none existed when this landed, see
-# issue #58).
+# runner (the one tm1craft's pipeline already uses; Gitea matches ALL labels,
+# so one label only). The hop needs its per-project key on the runner
+# (~/.ssh/activity_daemon_windows_build_ed25519, authorized on the box via
+# C:\ProgramData\ssh\administrators_authorized_keys) and the pre-pinned
+# ~/.ssh/activity_daemon_windows_known_hosts.
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build/backfill assets for, e.g. v0.3.5 (required on dispatch)"
+        required: true
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-amd64
-            package: activity-cli
-            bin: activity-daemon.exe
-            artifact: activity-daemon-windows-x86_64.exe
-          - os: release
-            package: server
-            bin: server
-            artifact: activity-server-linux-x86_64
-    name: Build ${{ matrix.artifact }}
-    runs-on: ${{ matrix.os }}
+  build-server:
+    name: Build activity-server-linux-x86_64
+    runs-on: release
     timeout-minutes: 60
+    env:
+      # On workflow_dispatch the ref is the default branch - the built tag
+      # comes from the input; a v* push carries it as ref_name.
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binary
-        run: cargo build --release -p ${{ matrix.package }}
+        run: cargo build --release -p server
 
       - name: Stage artifacts with sha256
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
-          sha256sum "dist/${{ matrix.artifact }}" > "dist/${{ matrix.artifact }}.sha256"
+          cp "target/release/server" "dist/activity-server-linux-x86_64"
+          sha256sum "dist/activity-server-linux-x86_64" > "dist/activity-server-linux-x86_64.sha256"
 
       - name: Publish to the GitHub Release for this tag
         shell: bash
@@ -66,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="Cubewise-JoeCHK/activity-daemon"
-          tag="${GITHUB_REF_NAME}"
+          tag="${RELEASE_TAG}"
           # gh must talk to github.com: on Gitea Actions GITHUB_API_URL
           # points at the Gitea instance (same pin as tm1craft's pipeline).
           export GH_HOST="github.com"
@@ -84,5 +100,57 @@ jobs:
           done
           gh release view "$tag" -R "$repo" >/dev/null
           gh release upload "$tag" -R "$repo" --clobber \
-            "dist/${{ matrix.artifact }}" \
-            "dist/${{ matrix.artifact }}.sha256"
+            "dist/activity-server-linux-x86_64" \
+            "dist/activity-server-linux-x86_64.sha256"
+
+  build-windows:
+    name: Build activity-daemon-windows-x86_64 (cibuild hop)
+    runs-on: release
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      # Default checkout: the triggering tag on a v* push (its tree carries
+      # the hop scripts - every tag descends from the #155 merge), the
+      # default branch on a dispatch (the backfill builds an older tag's
+      # code from this pipeline; the hop bundles the input tag from origin).
+      # fetch-depth: 0 - the git bundle needs the tag's full history.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run the Windows build hop
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "RELEASE_TAG '$RELEASE_TAG' is not vX.Y.Z - set the tag input on workflow_dispatch" >&2; exit 1 ;;
+          esac
+          bash scripts/release/windows-build-hop.sh "$RELEASE_TAG" dist
+
+      - name: Publish to the GitHub Release for this tag
+        shell: bash
+        env:
+          GH_RELEASE_PAT: ${{ secrets.GH_RELEASE_PAT }}
+        run: |
+          set -euo pipefail
+          repo="Cubewise-JoeCHK/activity-daemon"
+          tag="${RELEASE_TAG}"
+          export GH_HOST="github.com"
+          export GH_TOKEN="${GH_RELEASE_PAT}"
+          # Both legs race for the same release - retry the get-or-create
+          # a few times before failing loudly.
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+              break
+            fi
+            if gh release create "$tag" -R "$repo" -t "$tag" --notes "" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
+          gh release view "$tag" -R "$repo" >/dev/null
+          gh release upload "$tag" -R "$repo" --clobber \
+            "dist/activity-daemon-windows-x86_64.exe" \
+            "dist/activity-daemon-windows-x86_64.exe.sha256"
