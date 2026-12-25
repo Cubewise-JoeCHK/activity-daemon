@@ -95,6 +95,18 @@
 //!   title / 項目 / 來源 / 內文 / 片段 frame links, grouped by day, newest
 //!   first. Nothing is copied into a hub DB - the brain stays the single
 //!   home of the questions.
+//! - `POST /api/questions/answer` - submit the owner's answer for one
+//!   pending question card (issue #161): body
+//!   `{"question_path": "...", "answer": "...", "project": null|"..."}`;
+//!   the answer is carried verbatim inside the one-shot gateway turn prompt
+//!   (`docs/question-cards.md` contract) and the turn is fired in the
+//!   background over the gateway's container-to-container HTTP API
+//!   (bearer token from `OPENCLAW_GATEWAY_TOKEN`, quadlet env). 202 on
+//!   accept; 400/404/409/503 per the module docs.
+//! - `GET /api/questions/answer/status/{*path}` - the per-question
+//!   processing status `{"state": "submitted|processing|done|failed", ...}`
+//!   for the card UI to poll (issue #161); in-memory, a hub restart resets
+//!   it while the gateway turn runs on.
 //!
 //! All `/api/timesheet` endpoints follow the open `/api` precedent
 //! (issue #44): the hub is single-owner and tailnet-only, so owner-facing
@@ -153,6 +165,7 @@
 //! config file carries the `[timesheet]` section (issues #43/#45/#53)
 //! consumed by the worker, the draft endpoints and the export.
 
+pub mod answer;
 pub mod minio;
 pub mod questions;
 pub mod retention;
@@ -161,6 +174,7 @@ pub mod timesheet;
 pub mod web;
 pub mod whois;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -221,6 +235,15 @@ pub struct AppState {
     /// `GET /api/questions`. None when unset - the endpoint answers 503
     /// then, never a fake empty queue.
     questions_dir: Option<PathBuf>,
+    /// Answer seam (issue #161): the gateway one-shot turn target (base
+    /// url + bearer token from `OPENCLAW_GATEWAY_TOKEN`). None when unset -
+    /// the answer endpoint answers 503 then, never a fake acceptance.
+    answer_gateway: Option<answer::GatewayConfig>,
+    /// Answer seam per-question processing status (submitted → processing →
+    /// done/failed), polled by `GET /api/questions/answer/status/{*path}`.
+    /// In-memory by design (issue #161): a hub restart resets the statuses;
+    /// the gateway turn itself runs on unaffected.
+    answer_statuses: answer::StatusMap,
     /// When this state was constructed (= hub process start in production);
     /// surfaces as `hub.uptime_s` in the web UI's machine view.
     started_at: Instant,
@@ -344,6 +367,8 @@ impl AppState {
             retention,
             auth,
             questions_dir: None,
+            answer_gateway: None,
+            answer_statuses: Arc::new(Mutex::new(HashMap::new())),
             started_at: Instant::now(),
         })
     }
@@ -362,6 +387,14 @@ impl AppState {
     /// Returns the state for chaining.
     pub fn with_questions_dir(mut self, questions_dir: Option<PathBuf>) -> AppState {
         self.questions_dir = questions_dir;
+        self
+    }
+
+    /// Attach the gateway one-shot turn target (issue #161): production
+    /// main resolves `OPENCLAW_GATEWAY_TOKEN`; tests pass a config pointed
+    /// at a stub gateway. Returns the state for chaining.
+    pub fn with_answer_gateway(mut self, gateway: Option<answer::GatewayConfig>) -> AppState {
+        self.answer_gateway = gateway;
         self
     }
 
@@ -394,6 +427,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(timesheet::timesheet_router())
         .merge(secretary::secretary_router())
         .merge(questions::questions_router())
+        .merge(answer::answer_router())
         .with_state(state)
 }
 

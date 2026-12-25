@@ -1,0 +1,496 @@
+//! Question Cards answer seam (issue #161).
+//!
+//! `POST /api/questions/answer` - submit the owner's answer for one pending
+//! question card and start the one-shot gateway turn that folds it.
+//! `GET /api/questions/answer/status/{*path}` - the per-question processing
+//! status (submitted → processing → done, plus failed) a card can poll.
+//!
+//! The turn is triggered over the gateway's container-to-container HTTP API
+//! (`POST {GATEWAY_BASE_URL}/v1/chat/completions`, OpenAI-compatible agent
+//! turn, bearer token from `OPENCLAW_GATEWAY_TOKEN` via the quadlet env).
+//! The request runs in the gateway main session (`x-openclaw-session-key`),
+//! and its user message is the payload contract documented in
+//! `docs/question-cards.md`: the brain-relative question path, the owner's
+//! answer verbatim between the `ANSWER-VERBATIM-161` markers, the optional
+//! project, and the ordered fold instructions ending in a
+//! `QUESTION-CARD-FOLDED` / `QUESTION-CARD-FAILED` marker. The hub never
+//! writes the brain itself; the turn does (read-only Question/ mount + the
+//! brain server MCP).
+//!
+//! Status lives in memory (process-lifetime map): a hub restart mid-turn
+//! resets the card to the folder state (pending) while the gateway turn
+//! itself runs on unaffected. Durability beyond that is deliberately not
+//! built (issue #161). A turn is deduplicated: a path already submitted or
+//! processing answers 409; done/failed paths may be resubmitted.
+//!
+//! Token policy: the bearer token is carried in memory and only placed on
+//! the outbound `Authorization` header - never logged, never echoed into a
+//! response body or a failure detail. Owner-facing `/api` stays open per
+//! the `/api` precedent (crate docs).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{bad_request, json_response, AppState};
+
+/// Gateway base url inside the devbox-shared podman network (container-to-
+/// container DNS; no caddy path, no external surface).
+pub const GATEWAY_BASE_URL: &str = "http://openclaw-gateway:18789";
+
+/// The gateway main session (`agent:main:main`) - the session the one-shot
+/// fold runs in (issue #161 implementation decision).
+pub const MAIN_SESSION_KEY: &str = "agent:main:main";
+
+/// Verbatim markers framing the owner answer inside the turn prompt (the
+/// payload contract; see `docs/question-cards.md`).
+pub const ANSWER_OPEN_MARKER: &str = "<<<ANSWER-VERBATIM-161";
+pub const ANSWER_CLOSE_MARKER: &str = "ANSWER-VERBATIM-161>>>";
+
+/// Turn end markers the hub reads out of the completion reply.
+pub const FOLDED_MARKER: &str = "QUESTION-CARD-FOLDED";
+pub const FAILED_MARKER: &str = "QUESTION-CARD-FAILED";
+
+/// Fold budget: the project-assistant fold turn's own cap (the nightly
+/// runner gives the same 40 m). A turn past this lands as failed, the card
+/// shows it, nothing is silently pending forever.
+const TURN_TIMEOUT: Duration = Duration::from_secs(40 * 60);
+
+/// Gateway one-shot turn target: base url plus the bearer token read from
+/// `OPENCLAW_GATEWAY_TOKEN` (never committed, never logged).
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub base_url: String,
+    pub bearer_token: String,
+}
+
+/// Lifecycle of one submitted answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerState {
+    /// Accepted by the hub, the gateway turn has not started yet.
+    Submitted,
+    /// The gateway turn POST is in flight.
+    Processing,
+    /// The turn finished and reported `QUESTION-CARD-FOLDED`.
+    Done,
+    /// The turn failed (gateway error, timeout, or a `QUESTION-CARD-FAILED`
+    /// / missing end marker) - `detail` says why, never the token.
+    Failed,
+}
+
+impl AnswerState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AnswerState::Submitted => "submitted",
+            AnswerState::Processing => "processing",
+            AnswerState::Done => "done",
+            AnswerState::Failed => "failed",
+        }
+    }
+}
+
+/// One question's processing status, keyed by the question path (the card
+/// identity from `GET /api/questions`).
+#[derive(Debug, Clone)]
+pub struct AnswerStatus {
+    pub state: AnswerState,
+    pub submitted_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub detail: Option<String>,
+}
+
+/// Shared per-question status map (`AppState` field).
+pub type StatusMap = Arc<Mutex<HashMap<String, AnswerStatus>>>;
+
+/// Routes for the answer seam (merged into `build_router`).
+pub fn answer_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/questions/answer", post(api_submit_answer))
+        .route(
+            "/api/questions/answer/status/{*path}",
+            get(api_answer_status),
+        )
+}
+
+/// Submit body: the card's path (exactly as `/api/questions` lists it), the
+/// owner's answer verbatim, and the optional project name.
+#[derive(Debug, Deserialize)]
+pub struct AnswerSubmit {
+    pub question_path: String,
+    pub answer: String,
+    pub project: Option<String>,
+}
+
+async fn api_submit_answer(
+    State(state): State<AppState>,
+    Json(body): Json<AnswerSubmit>,
+) -> Response {
+    if let Err(reason) = validate_question_path(&body.question_path) {
+        return bad_request(reason);
+    }
+    if body.answer.is_empty() {
+        return bad_request("answer must not be empty");
+    }
+    if body.answer.contains(ANSWER_CLOSE_MARKER) {
+        return bad_request("answer must not contain the verbatim close marker");
+    }
+    let Some(gateway) = state.answer_gateway.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "answers not configured (set OPENCLAW_GATEWAY_TOKEN)",
+        )
+            .into_response();
+    };
+    let Some(questions_dir) = state.questions_dir.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "question cards not configured (set ACTIVITY_QUESTIONS_DIR)",
+        )
+            .into_response();
+    };
+
+    {
+        let statuses = state.answer_statuses.lock().expect("answer status lock");
+        if let Some(existing) = statuses.get(&body.question_path) {
+            if matches!(
+                existing.state,
+                AnswerState::Submitted | AnswerState::Processing
+            ) {
+                return (
+                    StatusCode::CONFLICT,
+                    format!(
+                        "an answer for {} is already {}",
+                        body.question_path,
+                        existing.state.as_str()
+                    ),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // The card must still be pending on the read-only mount: a typo or an
+    // already-folded question is refused before anything is triggered.
+    let card_path = questions_dir.join(&body.question_path);
+    let card_exists = tokio::task::spawn_blocking(move || card_path.is_file())
+        .await
+        .unwrap_or(false);
+    if !card_exists {
+        return (
+            StatusCode::NOT_FOUND,
+            format!(
+                "question file not found on the mount: {}",
+                body.question_path
+            ),
+        )
+            .into_response();
+    }
+
+    let prompt = turn_prompt(&body.question_path, body.project.as_deref(), &body.answer);
+    set_status(
+        &state.answer_statuses,
+        &body.question_path,
+        AnswerState::Submitted,
+        None,
+    );
+
+    let task_state = state.clone();
+    let task_path = body.question_path.clone();
+    tokio::spawn(run_gateway_turn(task_state, gateway, task_path, prompt));
+
+    json_response(
+        StatusCode::ACCEPTED,
+        json!({
+            "question_path": body.question_path,
+            "state": AnswerState::Submitted.as_str(),
+        }),
+    )
+}
+
+async fn api_answer_status(
+    State(state): State<AppState>,
+    AxumPath(question_path): AxumPath<String>,
+) -> Response {
+    let statuses = state.answer_statuses.lock().expect("answer status lock");
+    match statuses.get(&question_path) {
+        Some(status) => json_response(
+            StatusCode::OK,
+            json!({
+                "question_path": question_path,
+                "state": status.state.as_str(),
+                "submitted_at": status.submitted_at.to_rfc3339(),
+                "updated_at": status.updated_at.to_rfc3339(),
+                "detail": status.detail,
+            }),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("no answer submitted for {question_path}"),
+        )
+            .into_response(),
+    }
+}
+
+/// Brain-relative question path: no leading slash, no `..` component, no
+/// empty segments. It addresses the question page inside the turn prompt;
+/// the hub joins it only onto the read-only Question/ mount.
+fn validate_question_path(question_path: &str) -> Result<(), String> {
+    if question_path.is_empty() {
+        return Err("question_path must not be empty".to_string());
+    }
+    if question_path.starts_with('/') || question_path.starts_with('\\') {
+        return Err("question_path must be brain-relative (no leading slash)".to_string());
+    }
+    for component in question_path.split(['/', '\\']) {
+        if component.is_empty() {
+            return Err("question_path must not contain empty segments".to_string());
+        }
+        if component == ".." {
+            return Err("question_path must not contain ..".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// The one-shot turn prompt: the payload contract the gateway main session
+/// acts on (documented in `docs/question-cards.md`). The answer goes in
+/// byte-for-byte between the verbatim markers - no trimming, no rewriting.
+fn turn_prompt(question_path: &str, project: Option<&str>, answer: &str) -> String {
+    format!(
+        "One question-card answer arrived from the hub (activity-daemon question cards). Fold it now inside the brain, per the brain's project-assistant skill.\n\n\
+         question_path: {question_path}\n\
+         project: {project}\n\
+         owner answer, verbatim between the ANSWER-VERBATIM markers (copy it byte-for-byte, no rewriting):\n\
+         {ANSWER_OPEN_MARKER}\n{answer}\n{ANSWER_CLOSE_MARKER}\n\n\
+         Do, in order:\n\
+         1. Read the skill at .agents/skills/project-assistant/SKILL.md in the brain (brain server MCP tools; the brain server answers on http://openknowledge:3312/brain-mcp with Host header localhost:3312) and follow its hard rules.\n\
+         2. Plant the owner answer VERBATIM (byte-for-byte between the markers above) as a comment on the question page Question/{question_path} - the comment must exist before anything else changes.\n\
+         3. Fold per the skill's Workflow F: apply the answer, turn durable facts into knowledge, reply in the thread, resolve it, then remove the question file by its exact name.\n\
+         4. End your reply with a final line {FOLDED_MARKER} {question_path} on success, or {FAILED_MARKER} <reason> if you had to stop.\n",
+        question_path = question_path,
+        project = project.unwrap_or("(none given)"),
+        answer = answer,
+    )
+}
+
+/// Pull the verbatim answer back out of a turn prompt (the contract's parse
+/// half; the stub tests round-trip through it).
+pub fn extract_verbatim_answer(prompt: &str) -> Option<&str> {
+    let marker_end = prompt.find(ANSWER_OPEN_MARKER)? + ANSWER_OPEN_MARKER.len();
+    let body_start = if prompt[marker_end..].starts_with('\n') {
+        marker_end + 1
+    } else {
+        marker_end
+    };
+    let close = prompt[body_start..].find(&format!("\n{ANSWER_CLOSE_MARKER}"))? + body_start;
+    Some(&prompt[body_start..close])
+}
+
+/// Fire the one-shot turn and wait for the completion (up to
+/// `TURN_TIMEOUT`). Returns the reply text on an HTTP success; the error
+/// string names the failure without ever containing the bearer token.
+async fn trigger_gateway_turn(gateway: &GatewayConfig, prompt: &str) -> Result<String, String> {
+    let url = format!(
+        "{}/v1/chat/completions",
+        gateway.base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(TURN_TIMEOUT)
+        .build()
+        .map_err(|e| format!("gateway client build failed: {e}"))?;
+    let body = json!({
+        "model": "openclaw",
+        "messages": [{ "role": "user", "content": prompt }],
+    });
+    let response = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", gateway.bearer_token))
+        .header("x-openclaw-session-key", MAIN_SESSION_KEY)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("gateway turn timed out after {}s", TURN_TIMEOUT.as_secs())
+            } else {
+                format!("gateway request failed: {e}")
+            }
+        })?;
+    let status = response.status();
+    let payload: Value = response.json().await.map_err(|e| {
+        format!(
+            "gateway answered HTTP {} with an unreadable body: {e}",
+            status.as_u16()
+        )
+    })?;
+    if !status.is_success() {
+        return Err(format!("gateway answered HTTP {}", status.as_u16()));
+    }
+    let reply = payload["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    Ok(reply.to_string())
+}
+
+/// Background task for one submit: processing → (done | failed). The map
+/// entry keeps the original submitted_at; every transition refreshes
+/// updated_at. Failure details are truncated and never carry the token.
+async fn run_gateway_turn(
+    state: AppState,
+    gateway: GatewayConfig,
+    question_path: String,
+    prompt: String,
+) {
+    set_status(
+        &state.answer_statuses,
+        &question_path,
+        AnswerState::Processing,
+        None,
+    );
+    let (final_state, detail) = match trigger_gateway_turn(&gateway, &prompt).await {
+        Ok(reply) => {
+            if reply.contains(FOLDED_MARKER) {
+                (AnswerState::Done, None)
+            } else if let Some(reason) = reply_reason_after(&reply, FAILED_MARKER) {
+                (
+                    AnswerState::Failed,
+                    Some(format!("turn reported failure: {reason}")),
+                )
+            } else {
+                (
+                    AnswerState::Failed,
+                    Some("turn finished without a QUESTION-CARD-FOLDED marker".to_string()),
+                )
+            }
+        }
+        Err(detail) => (AnswerState::Failed, Some(detail)),
+    };
+    set_status(
+        &state.answer_statuses,
+        &question_path,
+        final_state,
+        detail.map(|text| truncate(&text, 500)),
+    );
+}
+
+/// The remainder of the first line that carries `marker`, trimmed, or None.
+fn reply_reason_after(reply: &str, marker: &str) -> Option<String> {
+    reply
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(marker))
+        .map(|rest| rest.trim_start().trim().to_string())
+        .filter(|rest| !rest.is_empty())
+}
+
+fn truncate(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(cap).collect();
+    cut.push('…');
+    cut
+}
+
+fn set_status(map: &StatusMap, question_path: &str, state: AnswerState, detail: Option<String>) {
+    let mut statuses = map.lock().expect("answer status lock");
+    let now = Utc::now();
+    let entry = statuses
+        .entry(question_path.to_string())
+        .or_insert_with(|| AnswerStatus {
+            state,
+            submitted_at: now,
+            updated_at: now,
+            detail: None,
+        });
+    entry.state = state;
+    entry.updated_at = now;
+    entry.detail = detail;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn question_path_validation_rules() {
+        assert!(validate_question_path("2026-12-24/question 1.md").is_ok());
+        assert!(validate_question_path("2026-12-21/named-card.md").is_ok());
+        for bad in [
+            "",
+            "/etc/passwd",
+            "\\windows",
+            "..",
+            "2026-12-24/../secrets.md",
+            "day//question 1.md",
+        ] {
+            assert!(
+                validate_question_path(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn verbatim_extraction_is_exact_even_with_embedded_newlines() {
+        let answer = "first line\r\n\ttabbed \"quoted\" \\backslash 中文：全寬\n";
+        let prompt = turn_prompt("2026-12-24/question 1.md", None, answer);
+        assert_eq!(extract_verbatim_answer(&prompt), Some(answer));
+        let prompt = turn_prompt("2026-12-24/q.md", Some("A660P001"), answer);
+        assert!(prompt.contains("project: A660P001"));
+        let prompt = turn_prompt("2026-12-24/q.md", None, answer);
+        assert!(prompt.contains("project: (none given)"));
+    }
+
+    #[test]
+    fn extraction_returns_none_without_both_markers() {
+        assert_eq!(extract_verbatim_answer("no markers at all"), None);
+        assert_eq!(
+            extract_verbatim_answer("<<<ANSWER-VERBATIM-161\nunclosed"),
+            None
+        );
+    }
+
+    #[test]
+    fn reply_reason_parses_marker_lines_only() {
+        let reply = "working...\nQUESTION-CARD-FAILED brain refused the comment\nnext line";
+        assert_eq!(
+            reply_reason_after(reply, FAILED_MARKER),
+            Some("brain refused the comment".to_string())
+        );
+        assert_eq!(reply_reason_after("nothing here", FAILED_MARKER), None);
+        assert_eq!(
+            reply_reason_after("QUESTION-CARD-FAILED   ", FAILED_MARKER),
+            None,
+            "an empty reason is not a reason"
+        );
+    }
+
+    #[test]
+    fn truncate_caps_by_chars_not_bytes() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(
+            truncate("abcde".repeat(200).as_str(), 500).chars().count(),
+            501
+        );
+        let cjk = "中".repeat(600);
+        assert_eq!(truncate(&cjk, 500).chars().count(), 501);
+    }
+
+    #[test]
+    fn state_strings_match_the_documented_contract() {
+        assert_eq!(AnswerState::Submitted.as_str(), "submitted");
+        assert_eq!(AnswerState::Processing.as_str(), "processing");
+        assert_eq!(AnswerState::Done.as_str(), "done");
+        assert_eq!(AnswerState::Failed.as_str(), "failed");
+    }
+}
