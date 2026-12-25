@@ -1067,23 +1067,27 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(run_worker(worker_db, ctx, shutdown_rx));
 
-        // wait for the analysis to land (poll_interval_s = 1)
+        // wait for the analysis to land (poll_interval_s = 1); the event and
+        // the cursor are two separate worker-connection writes, so both must
+        // be visible before the assertions below
         let mut events = Vec::new();
+        let mut cursor_reached = false;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             events = hub_db
                 .query_events(BUCKET_FRAME_ANALYSIS, None, None)
                 .expect("query");
-            if !events.is_empty() {
+            cursor_reached = hub_db
+                .refiner_cursor(CURSOR_NAME)
+                .expect("cursor")
+                .is_some();
+            if !events.is_empty() && cursor_reached {
                 break;
             }
         }
         assert_eq!(events.len(), 1, "worker must analyse the arrival");
         assert_eq!(events[0].data["frame_path"], rel);
-        assert!(hub_db
-            .refiner_cursor(CURSOR_NAME)
-            .expect("cursor")
-            .is_some());
+        assert!(cursor_reached, "worker must advance the refiner cursor");
 
         shutdown_tx.send(true).expect("shutdown send");
         tokio::time::timeout(Duration::from_secs(10), worker)
