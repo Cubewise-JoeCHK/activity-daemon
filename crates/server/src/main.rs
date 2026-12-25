@@ -9,6 +9,7 @@
 //! | `ACTIVITY_DATA`   | `./data`                | media root (`$DATA/media`)    |
 //! | `ACTIVITY_TOKEN`  | unset                   | require `X-Activity-Token`    |
 //! | `ACTIVITY_CONFIG` | `$ACTIVITY_DATA/config.toml` | server config (`[retention]`, `[retention.minio]`, `[timesheet]`) |
+//! | `ACTIVITY_QUESTIONS_DIR` | unset | brain `Question/` mount for the Question Cards queue (#160); unset = `/api/questions` answers 503 |
 //! | `RUST_LOG`        | `info`                  | log filter for library logs (env_logger) |
 //! | `ACTIVITY_MINIO_ACCESS_KEY` | unset         | MinIO tier access key (#39)   |
 //! | `ACTIVITY_MINIO_SECRET_KEY` | unset         | MinIO tier secret key (#39)   |
@@ -109,6 +110,18 @@ fn main() {
     let auth = AuthConfig::detect();
     println!("auth mode: {}", auth.describe());
 
+    // Question Cards seam (issue #160): the brain's Question/ folder,
+    // read-only mounted by the hub quadlet. Unset = the queue endpoint
+    // answers 503 (loud misconfiguration) instead of an empty queue.
+    let questions_dir = std::env::var("ACTIVITY_QUESTIONS_DIR")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    match &questions_dir {
+        Some(dir) => println!("question cards: serving {dir}", dir = dir.display()),
+        None => println!("question cards: disabled (ACTIVITY_QUESTIONS_DIR unset)"),
+    }
+
     // Library logs (the timesheet worker, issue #43) need a backend:
     // default to info, `RUST_LOG` overrides per env_logger convention.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -126,7 +139,9 @@ fn main() {
     })
     // Issue #53: the style PUT needs the file path to persist
     // `[timesheet.style]` back into the config the hub started from.
-    .with_config_path(config_path);
+    .with_config_path(config_path)
+    // Issue #160: the brain Question/ mount behind /api/questions.
+    .with_questions_dir(questions_dir);
 
     // Timesheet frame-analysis worker (issue #43): same SQLite file, its
     // own dedicated connection (issue #70 - analysis passes must never hold
