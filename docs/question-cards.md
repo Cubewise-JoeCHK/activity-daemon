@@ -68,11 +68,18 @@ with 409; `done`/`failed` paths may be resubmitted and the status resets.
 ## Payload contract — hub → gateway
 
 Transport: `POST {base}/v1/chat/completions` on the gateway's
-OpenAI-compatible HTTP surface, container-to-container over the
-devbox-shared podman network. No caddy path, no external surface.
+OpenAI-compatible HTTP surface, container-to-container on the devbox
+podman network. No caddy path, no external surface.
 
-- base url (fixed): `http://openclaw-gateway:18789`
-  (`server::answer::GATEWAY_BASE_URL`)
+- base url: `ACTIVITY_GATEWAY_URL`, default
+  `http://openclaw-gateway:18789` (`server::answer::GATEWAY_BASE_URL`).
+  The gateway rejects gateway-authenticated routes from sources inside
+  its `gateway.trustedProxies` ranges (the whole devbox-shared podman
+  network is in them), so the hub reaches the gateway over the dedicated
+  `systemd-devbox-hub-gateway` network instead, where the gateway is
+  aliased `openclaw-gateway-gw` and the call takes the direct bearer
+  path: `ACTIVITY_GATEWAY_URL=http://openclaw-gateway-gw:18789`
+  (applied wiring; see `docs/hub-applied/`).
 - headers:
   - `Authorization: Bearer $OPENCLAW_GATEWAY_TOKEN` — the gateway auth
     token, read from the hub's quadlet env into memory only; never
