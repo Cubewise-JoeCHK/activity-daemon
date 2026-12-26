@@ -186,6 +186,7 @@
     } else {
       jobs.push(refreshMachines());
       if (state.view === "cal") jobs.push(refreshCalendar());
+      if (state.view === "qc") jobs.push(refreshQuestionDeck({ quiet: true }));
     }
     Promise.allSettled(jobs).finally(() => {
       setTimeout(() => $("#refresh-btn").classList.remove("spin"), 400);
@@ -202,6 +203,7 @@
   function viewFromHash() {
     if (location.hash.includes("calendar")) return "cal";
     if (location.hash.includes("timesheet")) return "ts";
+    if (location.hash.includes("questions")) return "qc";
     return "machine";
   }
 
@@ -210,14 +212,18 @@
     $("#view-machine").classList.toggle("on", view === "machine");
     $("#view-cal").classList.toggle("on", view === "cal");
     $("#view-ts").classList.toggle("on", view === "ts");
+    $("#view-qc").classList.toggle("on", view === "qc");
     $("#rail-machine").classList.toggle("on", view === "machine");
     $("#rail-cal").classList.toggle("on", view === "cal");
     $("#rail-ts").classList.toggle("on", view === "ts");
-    const hash = view === "cal" ? "calendar" : view === "ts" ? "timesheet" : "machine";
+    $("#rail-qc").classList.toggle("on", view === "qc");
+    $("#rail-qc").setAttribute("aria-current", view === "qc" ? "page" : "false");
+    const hash = view === "cal" ? "calendar" : view === "ts" ? "timesheet" : view === "qc" ? "questions" : "machine";
     history.replaceState(null, "", "#" + hash);
     if (view === "cal" && !state.weekCal) refreshCalendar();
     if (view === "machine" && !state.machines) refreshMachines();
     if (view === "ts") showTimesheet();
+    if (view === "qc") showQuestionCards(); else hideQuestionCards();
     if (view !== "ts") pauseDayPlayer();
   }
 
@@ -2444,12 +2450,1138 @@
     new ResizeObserver(() => { dpBuildRuler(); dpLayoutPins(); }).observe(e.tl);
   }
 
+  const QC = {
+    DWELL_MS: 1500,
+    POLL_MS: 2000,
+    PRELOAD: 6,
+    BUSY: ["submitted", "processing"],
+    LABEL: { submitted: "Submitted", processing: "Processing", done: "Done", failed: "Failed" },
+    INTERACTIVE: "input, textarea, select, button, a[href], summary, [contenteditable]:not([contenteditable='false'])",
+  };
+
+  const qc = {
+    entries: [], status: new Map(), drafts: new Map(), imgs: new Map(),
+    current: null, frame: 0, playing: false, auto: false,
+    timer: 0, pollTimer: 0, staleTimer: 0, req: 0,
+    started: false, focusedOnce: false, refocus: false, load: "loading", loadError: null,
+    busy: null, deckOpen: false, focusNext: false,
+    shownSrc: null, shownImg: null, renderedSig: null,
+    el: null, clip: null, form: null, projects: [],
+    narrow: window.matchMedia("(max-width: 900px)"),
+    reduced: window.matchMedia("(prefers-reduced-motion: reduce)"),
+  };
+
+  const qcLb = { scale: 1, tx: 0, ty: 0, drag: null, opener: null, open: false };
+
+  function qcEls() {
+    if (qc.el) return qc.el;
+    const byId = (id) => document.getElementById(id);
+    qc.el = {
+      view: byId("view-qc"), pane: byId("qc-pane"), main: document.querySelector("#view-qc .main"),
+      summary: byId("qc-summary"), deck: byId("qc-deck"), toggle: byId("qc-deck-toggle"), scrim: byId("qc-scrim"),
+      position: byId("qc-position"), positionSub: byId("qc-position-sub"), prev: byId("qc-prev"), next: byId("qc-next"),
+      scroll: byId("qc-scroll"), status: byId("qc-status"),
+      lb: byId("qc-lb"), lbImg: byId("qc-lb-img"), lbTime: byId("qc-lb-time"), lbStage: byId("qc-lb-stage"),
+      lbClose: byId("qc-lb-close"), lbIn: byId("qc-lb-zoom-in"), lbOut: byId("qc-lb-zoom-out"), lbReset: byId("qc-lb-reset"),
+    };
+    return qc.el;
+  }
+
+  function qcAnnounce(text) {
+    const el = qcEls().status;
+    el.textContent = "";
+    setTimeout(() => { el.textContent = text; }, 30);
+  }
+
+  function qcLang(text) {
+    return /[\u3400-\u9FFF\uF900-\uFAFF]/.test(String(text || "")) ? ' lang="zh-Hant-HK"' : "";
+  }
+
+  function qcPlain(text) {
+    return String(text || "").replace(/`([^`]*)`/g, "$1");
+  }
+
+  function qcFrameSrc(url) {
+    let u;
+    try { u = new URL(String(url || ""), location.href); } catch (err) { return ""; }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    if (/^\/api\/timesheet\/frame\/[0-9a-fA-F]{16}$/.test(u.pathname)) return u.pathname + u.search;
+    return u.href;
+  }
+
+  function qcTitleParts(title) {
+    const raw = String(title || "");
+    const m = /^Question\s+(\d+)\s*·\s*(\d{4}-\d{2}-\d{2})(?:\s*·\s*(\d{1,2}:\d{2}(?::\d{2})?\s*[\u2010-\u2013~～至]\s*\d{1,2}:\d{2}(?::\d{2})?))?(?:\s*·)?\s*(.*)$/.exec(raw);
+    if (!m) return { num: null, span: null, text: raw };
+    return { num: Number(m[1]), day: m[2], span: m[3] ? m[3].replace(/\s+/g, "") : null, text: m[4].trim() || raw };
+  }
+
+  function qcSpanSeconds(span) {
+    const m = /^(\d{1,2}):(\d{2})(?::\d{2})?[\u2010-\u2013~～至](\d{1,2}):(\d{2})(?::\d{2})?$/.exec(span || "");
+    if (!m) return null;
+    const from = +m[1] * 60 + +m[2];
+    const to = +m[3] * 60 + +m[4];
+    return to > from ? (to - from) * 60 : null;
+  }
+
+  function qcDayLabel(date) {
+    const today = new Date();
+    const relative = date === isoDate(today) ? "Today" : date === isoDate(addDays(today, -1)) ? "Yesterday" : "";
+    const weekday = new Date(date + "T00:00:00").toLocaleString("en-GB", { weekday: "short" });
+    return date + " · " + weekday + (relative ? " · " + relative : "");
+  }
+
+  function qcCurrent() {
+    return qc.entries.find((x) => x.path === qc.current) || null;
+  }
+
+  function qcCurrentFrames() {
+    return (qcCurrent()?.card.frames) || [];
+  }
+
+  function qcStateOf(path) {
+    return qc.status.get(path)?.state || "open";
+  }
+
+  function qcLocked(path) {
+    const st = qcStateOf(path);
+    return qc.busy === path || (st !== "open" && st !== "failed");
+  }
+
+  function qcPositionText() {
+    const i = qc.entries.findIndex((x) => x.path === qc.current);
+    return i < 0 ? "" : "Card " + (i + 1) + " of " + qc.entries.length;
+  }
+
+  async function qcFetchStatus(path) {
+    const res = await fetch("/api/questions/answer/status/" + path.split("/").map(encodeURIComponent).join("/"), { cache: "no-store" });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+  }
+
+  async function refreshQuestionDeck(opts) {
+    const quiet = !!(opts && opts.quiet);
+    const token = ++qc.req;
+    if (!quiet) {
+      qc.load = "loading";
+      qc.loadError = null;
+      qcRenderAll();
+    }
+    let payload;
+    try {
+      payload = await fetchJSON("/api/questions");
+    } catch (err) {
+      if (token !== qc.req) return;
+      if (quiet && qc.load !== "loading") return;
+      qc.load = "error";
+      qc.loadError = { status: err.status || 0 };
+      qcRenderAll();
+      qcAnnounce("Couldn't load the queue");
+      return;
+    }
+    if (token !== qc.req) return;
+    const before = qc.current;
+    const index = qc.entries.findIndex((x) => x.path === before);
+    qc.entries = [];
+    for (const day of payload.days || []) {
+      for (const card of day.questions || []) {
+        qc.entries.push({ path: card.path, date: day.date, card, parts: qcTitleParts(card.title) });
+      }
+    }
+    if (qcPrune(qc.drafts)) qcStoreDrafts();
+    qcPrune(qc.status);
+    qc.load = qc.entries.length ? "ready" : "empty";
+    let moved = false;
+    let arrived = false;
+    if (!qc.entries.some((x) => x.path === before)) {
+      const next = qc.entries[Math.min(Math.max(index, 0), qc.entries.length - 1)] || null;
+      moved = !!before;
+      arrived = !!next;
+      qcStopClip();
+      qc.current = next ? next.path : null;
+      qc.frame = 0;
+      qc.renderedSig = null;
+    }
+    qcSweepStatus();
+    qcRenderAll();
+    qcSchedule();
+    const e = qcEls();
+    if (!qc.focusedOnce && qc.load === "ready" && state.view === "qc" && !e.view.contains(document.activeElement)) {
+      qc.focusedOnce = true;
+      qcFocusCard();
+    }
+    if (moved) {
+      qcAnnounce(qc.load === "empty"
+        ? "That card left the queue. The queue is clear."
+        : "That card left the queue. " + qcPositionText());
+    }
+    if (arrived && qc.load === "ready") qcAutoPlay();
+  }
+
+  function qcPrune(map) {
+    let swept = false;
+    for (const path of map.keys()) {
+      if (qc.entries.some((x) => x.path === path)) continue;
+      map.delete(path);
+      swept = true;
+    }
+    return swept;
+  }
+
+  async function qcSweepStatus() {
+    const paths = qc.entries.map((x) => x.path);
+    const before = new Map(paths.map((p) => [p, qc.status.get(p)]));
+    const results = await Promise.allSettled(paths.map(qcFetchStatus));
+    let changed = false;
+    let done = false;
+    results.forEach((r, i) => {
+      if (r.status !== "fulfilled") return;
+      const path = paths[i];
+      const prev = before.get(path);
+      if (qc.status.get(path) !== prev) return;
+      const next = r.value;
+      if (!next) {
+        if (!prev) return;
+        qc.status.delete(path);
+      } else {
+        if (prev?.state === next.state && prev.detail === next.detail) return;
+        qc.status.set(path, next);
+        done = done || next.state === "done";
+      }
+      changed = true;
+    });
+    if (!changed) return;
+    qcRenderDeck();
+    qcRenderHead();
+    qcRenderStatus();
+    qcSchedule();
+    if (done) refreshQuestionDeck({ quiet: true });
+  }
+
+  async function qcPollStatus() {
+    const active = qc.entries.filter((x) => QC.BUSY.includes(qcStateOf(x.path)));
+    const results = await Promise.allSettled(active.map((x) => qcFetchStatus(x.path)));
+    let changed = false;
+    let terminal = false;
+    results.forEach((r, i) => {
+      if (r.status !== "fulfilled") return;
+      const path = active[i].path;
+      const prev = qc.status.get(path);
+      if (!r.value) {
+        qc.status.delete(path);
+        changed = true;
+        return;
+      }
+      if (prev?.state === r.value.state && prev.detail === r.value.detail) return;
+      qc.status.set(path, r.value);
+      changed = true;
+      if (r.value.state === "done" || r.value.state === "failed") {
+        terminal = true;
+        qcAnnounce(r.value.state === "done"
+          ? "Folded. The answer landed in the brain."
+          : "Folding failed: " + (r.value.detail || "no reason given"));
+      }
+    });
+    if (!changed) {
+      qcSchedule();
+      return;
+    }
+    qcRenderDeck();
+    qcRenderHead();
+    qcRenderStatus();
+    qcSchedule();
+    if (terminal) refreshQuestionDeck({ quiet: true });
+  }
+
+  function qcSchedule() {
+    clearTimeout(qc.pollTimer);
+    qc.pollTimer = 0;
+    if (state.view !== "qc") return;
+    if (!qc.entries.some((x) => QC.BUSY.includes(qcStateOf(x.path)))) return;
+    qc.pollTimer = setTimeout(qcPollStatus, QC.POLL_MS);
+  }
+
+  function qcRenderAll() {
+    qcRenderDeck();
+    qcRenderHead();
+    qcRenderCard();
+  }
+
+  function qcMarker(state) {
+    const icon = state === "open" ? "#i-qmark" : state === "failed" ? "#i-alert" : state === "done" ? "#i-check" : "#i-clock";
+    const tone = state === "open" ? " is-open" : state === "done" ? " is-done" : state === "failed" ? " qc-mk-failed" : " qc-mk-busy";
+    return `<span class="dp-mk dp-marker${tone}" aria-hidden="true"><svg><use href="${icon}"/></svg></span>`;
+  }
+
+  function qcLozenge(state) {
+    return `<span class="qc-lozenge qc-lozenge-${state}">${QC.LABEL[state] || state}</span>`;
+  }
+
+  function qcCardLabel(entry) {
+    const p = entry.parts;
+    return p.num != null && p.text !== entry.card.title ? "Question " + p.num + " · " + p.text : entry.card.title;
+  }
+
+  function qcRenderDeck() {
+    const e = qcEls();
+    const active = e.deck.contains(document.activeElement) ? document.activeElement.dataset.path : null;
+    if (qc.load !== "ready") {
+      e.summary.textContent = "";
+      e.deck.innerHTML = qc.load === "error" ? '<div class="qc-pane-note">The queue can&#39;t be read right now.</div>'
+        : qc.load === "empty" ? '<div class="qc-pane-note">No pending questions.</div>'
+        : '<div class="qc-pane-note">Loading…</div>';
+      return;
+    }
+    const days = new Map();
+    for (const entry of qc.entries) {
+      if (!days.has(entry.date)) days.set(entry.date, []);
+      days.get(entry.date).push(entry);
+    }
+    const inProgress = qc.entries.filter((x) => QC.BUSY.includes(qcStateOf(x.path))).length;
+    e.summary.textContent = qc.entries.length + " pending across " + days.size + (days.size === 1 ? " day" : " days")
+      + (inProgress ? " · " + inProgress + " in progress" : "");
+    let html = "";
+    for (const [date, list] of days) {
+      const busy = list.filter((x) => QC.BUSY.includes(qcStateOf(x.path))).length;
+      html += `<h2 class="qc-day-h"><span class="qc-day-date">${esc(qcDayLabel(date))}</span><span class="qc-day-count">${list.length} pending${busy ? " · " + busy + " in progress" : ""}</span></h2><ul class="qc-day-list">`;
+      for (const entry of list) {
+        const st = qcStateOf(entry.path);
+        const current = entry.path === qc.current;
+        const label = qcCardLabel(entry);
+        html += `<li><button type="button" class="qc-card-btn" data-path="${esc(entry.path)}" tabindex="${current ? "0" : "-1"}" aria-current="${current}">${qcMarker(st)}<span class="qc-card-body"><span class="qc-card-title"${qcLang(label)}>${esc(label)}</span><span class="qc-card-sub">${st === "open" ? "" : qcLozenge(st)}${entry.parts.span ? `<span>${esc(entry.parts.span)}</span>` : ""}${(entry.card.frames || []).length ? "" : '<span class="qc-noclip">No screenshots</span>'}</span></span></button></li>`;
+      }
+      html += "</ul>";
+    }
+    e.deck.innerHTML = html;
+    e.deck.querySelectorAll(".qc-card-btn").forEach((btn) => {
+      btn.addEventListener("click", () => qcPick(btn.dataset.path));
+      btn.addEventListener("keydown", qcDeckKey);
+    });
+    if (active) qcFocusDeck(active, true);
+  }
+
+  function qcFocusDeck(path, still) {
+    const deck = qcEls().deck;
+    deck.querySelectorAll(".qc-card-btn").forEach((b) => { b.tabIndex = b.dataset.path === path ? 0 : -1; });
+    const btn = deck.querySelector(`.qc-card-btn[data-path="${CSS.escape(path)}"]`);
+    if (btn) btn.focus(still ? { preventScroll: true } : undefined);
+  }
+
+  function qcDeckKey(ev) {
+    const i = qc.entries.findIndex((x) => x.path === ev.currentTarget.dataset.path);
+    let j = null;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowRight") j = (i + 1) % qc.entries.length;
+    else if (ev.key === "ArrowUp" || ev.key === "ArrowLeft") j = (i - 1 + qc.entries.length) % qc.entries.length;
+    else if (ev.key === "Home") j = 0;
+    else if (ev.key === "End") j = qc.entries.length - 1;
+    if (j === null || i < 0) return;
+    ev.preventDefault();
+    qcFocusDeck(qc.entries[j].path);
+    if (!qc.narrow.matches) qcSelect(qc.entries[j].path);
+  }
+
+  function qcPick(path) {
+    const drawer = qc.narrow.matches;
+    qcSelect(path);
+    if (drawer) {
+      qcCloseDeck();
+      qcFocusCard();
+    }
+  }
+
+  function qcSelect(path, opts) {
+    const entry = qc.entries.find((x) => x.path === path);
+    if (!entry) return;
+    const changed = qc.current !== path;
+    qcStopClip();
+    if (changed) qc.frame = 0;
+    qc.current = path;
+    qcRenderDeck();
+    qcRenderHead();
+    qcRenderCard();
+    if (opts && opts.focusCard) qcFocusCard();
+    if (changed) {
+      qcEls().scroll.scrollTop = 0;
+      qcAutoPlay();
+      qcAnnounce(qcPositionText() + ". " + (entry.parts.text || entry.card.title));
+    }
+  }
+
+  function qcStepCard(delta) {
+    const e = qcEls();
+    const i = qc.entries.findIndex((x) => x.path === qc.current);
+    const j = Math.min(qc.entries.length - 1, Math.max(0, i + delta));
+    if (i < 0 || j === i) return;
+    qcSelect(qc.entries[j].path, { focusCard: e.scroll.contains(document.activeElement) });
+  }
+
+  function qcFocusCard() {
+    qcEls().scroll.querySelector(".qc-qtitle")?.focus({ preventScroll: true });
+  }
+
+  function qcRenderHead() {
+    const e = qcEls();
+    const i = qc.entries.findIndex((x) => x.path === qc.current);
+    const ready = qc.load === "ready" && i >= 0;
+    e.position.textContent = ready ? i + 1 + " of " + qc.entries.length : "問題卡";
+    e.position.lang = ready ? "en" : "zh-Hant-HK";
+    if (!ready) {
+      e.positionSub.textContent = "";
+    } else {
+      const entry = qc.entries[i];
+      const st = qcStateOf(entry.path);
+      const bits = [entry.date];
+      if (entry.parts.num != null) bits.push("Question " + entry.parts.num);
+      if (entry.parts.span) bits.push(entry.parts.span);
+      e.positionSub.innerHTML = (st === "open" ? "" : qcLozenge(st)) + "<span>" + esc(bits.join(" · ")) + "</span>";
+    }
+    const single = !ready || qc.entries.length < 2;
+    e.prev.disabled = single;
+    e.next.disabled = single;
+  }
+
+  function qcStateHtml(kind) {
+    if (kind === "loading") return '<div class="qc-state"><span>Loading the queue…</span></div>';
+    if (kind === "empty") {
+      return '<div class="qc-state"><span class="dp-mk is-done" aria-hidden="true"><svg><use href="#i-check"/></svg></span><h2>Queue clear</h2><p>Every question is answered and folded. New ones appear here as the project-assistant raises them.</p><button type="button" class="ts-btn qc-retry">Refresh</button></div>';
+    }
+    const status = qc.loadError?.status || 0;
+    const text = status === 503
+      ? "Question cards aren&#39;t set up on this hub yet: the brain&#39;s Question folder isn&#39;t mounted (set ACTIVITY_QUESTIONS_DIR)."
+      : status >= 500
+        ? "The hub couldn&#39;t read the Question folder. Check the mount, then try again."
+        : "The hub didn&#39;t answer. Check that it is running, then try again.";
+    return `<div class="qc-state"><span class="dp-mk qc-mk-failed" aria-hidden="true"><svg><use href="#i-alert"/></svg></span><h2>Couldn&#39;t load the queue</h2><p>${text}</p><button type="button" class="ts-btn qc-retry">Try again</button></div>`;
+  }
+
+  function qcRenderCard() {
+    const e = qcEls();
+    const entry = qcCurrent();
+    const sig = entry ? JSON.stringify(entry.card) : null;
+    const held = e.scroll.contains(document.activeElement);
+    e.scroll.setAttribute("aria-busy", String(qc.load === "loading"));
+    if (qc.load === "loading") {
+      if (held) qc.refocus = true;
+      e.scroll.innerHTML = qcStateHtml("loading");
+      qc.clip = null;
+      qc.form = null;
+      qc.renderedSig = null;
+      return;
+    }
+    if (qc.load === "error" || qc.load === "empty" || !entry) {
+      if (held) qc.refocus = true;
+      qc.clip = null;
+      qc.form = null;
+      qc.renderedSig = null;
+      e.scroll.innerHTML = qcStateHtml(qc.load === "error" ? "error" : "empty");
+      const retry = e.scroll.querySelector(".qc-retry");
+      retry?.addEventListener("click", () => refreshQuestionDeck());
+      if (qc.refocus) {
+        qc.refocus = false;
+        retry?.focus();
+      }
+      return;
+    }
+    if (sig === qc.renderedSig && qc.form) {
+      qcRenderStatus();
+      return;
+    }
+    const scroll = e.scroll.scrollTop;
+    qc.imgs.clear();
+    qc.shownImg = null;
+    qc.shownSrc = null;
+    e.scroll.innerHTML = qcCardHtml(entry);
+    qc.renderedSig = sig;
+    qcWireCard(entry);
+    e.scroll.scrollTop = scroll;
+    if (qc.refocus || held) {
+      qc.refocus = false;
+      qcFocusCard();
+    }
+  }
+
+  function qcCardHtml(entry) {
+    const c = entry.card;
+    const p = entry.parts;
+    const frames = c.frames || [];
+    const title = p.text || c.title;
+    const seconds = qcSpanSeconds(p.span);
+    const facts = [];
+    if (p.span) facts.push(["Time", esc(p.span) + (seconds ? ` <span class="qc-dur">· ${fmtDur(seconds)}</span>` : "")]);
+    if (c.project) facts.push(["Project", esc(qcPlain(c.project))]);
+    if (c.source) facts.push(["Source", esc(qcPlain(c.source))]);
+    return `
+      <article class="qc-card" aria-labelledby="qc-qtitle">
+        <h2 class="qc-qtitle" id="qc-qtitle" tabindex="-1"${qcLang(title)}>${esc(title)}</h2>
+        ${facts.length ? `<dl class="qc-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
+        ${c.body ? `<p class="qc-qbody"${qcLang(c.body)}>${esc(c.body)}</p>` : ""}
+        ${frames.length ? qcClipHtml(frames) : qcNoClipHtml(entry)}
+        <p class="qc-keys" id="qc-clip-keys">${frames.length > 1 ? "Space: play or pause · , .: step a frame · " : ""}← →: previous or next card · Enter: answer</p>
+        <form class="qc-answer-box" autocomplete="off" novalidate>
+          <label class="dp-lbl" for="qc-answer">Your answer</label>
+          <textarea class="dp-answer qc-answer" id="qc-answer" rows="3" placeholder="Describe what you were working on, or what should be recorded"></textarea>
+          <div class="qc-project-row">
+            <div class="qc-field">
+              <label class="dp-lbl" for="qc-project">Project (optional)</label>
+              <input class="qc-project" id="qc-project" list="qc-project-list" placeholder="e.g. A486P008" maxlength="200">
+              <datalist id="qc-project-list"></datalist>
+            </div>
+            <button type="submit" class="ts-btn primary qc-submit">Submit answer</button>
+          </div>
+          <p class="qc-hint"><span class="qc-kbd">Ctrl+Enter submits · Esc leaves the answer box · </span>Sent word for word to the brain.</p>
+          <span class="qc-alert" role="alert" hidden></span>
+          <div class="qc-progress" hidden></div>
+        </form>
+      </article>`;
+  }
+
+  function qcClipHtml(frames) {
+    const n = frames.length;
+    const range = n > 1;
+    return `
+      <section class="qc-clip" aria-label="Screenshots of the questioned span">
+        <div class="dp-well qc-well">
+          <div class="dp-wellbar">
+            <div class="dp-meta qc-meta"></div>
+            <button type="button" class="icon-btn sm qc-enlarge" title="Enlarge frame (Esc closes)" aria-label="Enlarge frame" disabled><svg aria-hidden="true"><use href="#i-search"/></svg></button>
+          </div>
+          <div class="dp-frame qc-frame">
+            <button type="button" class="dp-host qc-well-open" aria-label="Enlarge frame" disabled></button>
+            <div class="dp-pane" hidden></div>
+            <div class="dp-spinner" role="img" aria-label="Loading frame" hidden></div>
+          </div>
+        </div>
+        ${range ? `
+        <div class="qc-controls">
+          <button type="button" class="icon-btn" data-step="-1" title="Previous frame (,)" aria-label="Previous frame"><svg aria-hidden="true"><use href="#i-chevl"/></svg></button>
+          <button type="button" class="dp-play qc-play" aria-label="Play" aria-describedby="qc-clip-keys"><svg class="qc-icon-play" aria-hidden="true"><use href="#i-play"/></svg><svg class="qc-icon-pause" aria-hidden="true" hidden><use href="#i-pause"/></svg><span class="qc-play-label">Play</span></button>
+          <button type="button" class="icon-btn" data-step="1" title="Next frame (.)" aria-label="Next frame"><svg aria-hidden="true"><use href="#i-chevr"/></svg></button>
+          <p class="qc-readout"><span class="qc-readout-time qc-time">--:--:--</span><span class="qc-readout-sub">${esc(frames[0].ts)} – ${esc(frames[n - 1].ts)} · ${n} frames</span></p>
+        </div>
+        <div class="qc-strip">
+          <div class="qc-strip-scroll">
+            <div class="qc-tl" style="--n:${n}">
+              <div class="qc-ticks" aria-hidden="true">${frames.map((_, i) => `<span class="qc-tick" style="left:${((i + 0.5) / n * 100).toFixed(4)}%"></span>`).join("")}</div>
+              <input type="range" class="dp-scrub qc-scrub" id="qc-scrub" min="0.5" max="${n - 0.5}" step="1" value="0.5" aria-label="Clip position">
+            </div>
+            <div class="qc-thumbs" role="group" aria-label="Frames in the clip">${frames.map((f, i) => {
+              const src = qcFrameSrc(f.url);
+              return `<button type="button" class="qc-thumb" data-frame="${i}" aria-pressed="${i === 0}" aria-label="Show frame ${esc(f.ts)}"${src ? "" : " disabled"}>${src ? `<img src="${esc(src)}" alt="" loading="${i < QC.PRELOAD ? "eager" : "lazy"}" decoding="async">` : ""}<span class="qc-thumb-time">${esc(f.ts)}</span></button>`;
+            }).join("")}</div>
+          </div>
+        </div>` : ""}
+      </section>`;
+  }
+
+  function qcNoClipHtml(entry) {
+    const link = qcReplayLink(entry);
+    return `
+      <section class="qc-clip" aria-label="Screenshots">
+        <div class="dp-well qc-well-noclip">
+          <div class="dp-frame">
+            <div class="dp-pane">
+              <svg aria-hidden="true"><use href="#i-noframe"/></svg>
+              <span class="dp-big">No screenshots attached</span>
+              <span class="dp-small">Replay the day in the hub to see what was on screen around this question.</span>
+              ${link.same
+                ? `<a class="dp-wellbtn qc-replay" href="#timesheet" data-day="${esc(entry.date)}">Replay ${esc(entry.date)} in the hub</a>`
+                : `<a class="dp-wellbtn" href="${esc(link.url)}" target="_blank" rel="noopener">Open the replay link</a>`}
+            </div>
+          </div>
+        </div>
+      </section>`;
+  }
+
+  function qcReplayLink(entry) {
+    const raw = String(entry.card.replay_url || "");
+    if (!raw) return { same: true, url: "#timesheet" };
+    try {
+      const parsed = new URL(raw, location.href);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { same: true, url: "#timesheet" };
+      const same = parsed.origin === location.origin || /#(timesheet|calendar|machine|questions)/.test(parsed.hash);
+      return { same, url: parsed.href };
+    } catch (err) {
+      return { same: true, url: "#timesheet" };
+    }
+  }
+
+  function qcWireCard(entry) {
+    const root = qcEls().scroll;
+    root.querySelectorAll(".qc-replay").forEach((a) => a.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      openDayInTimesheet(a.dataset.day);
+    }));
+    qc.clip = null;
+    if ((entry.card.frames || []).length) qcWireClip();
+    const form = root.querySelector(".qc-answer-box");
+    const answer = form.querySelector(".qc-answer");
+    const project = form.querySelector(".qc-project");
+    const submit = form.querySelector(".qc-submit");
+    qc.form = { form, answer, project, submit, alertEl: form.querySelector(".qc-alert") };
+    const draft = qc.drafts.get(entry.path);
+    answer.value = draft ? draft.answer : "";
+    project.value = draft ? draft.project : "";
+    qcFillProjects(form.querySelector("datalist"));
+    const save = () => {
+      if (answer.value || project.value) qc.drafts.set(entry.path, { answer: answer.value, project: project.value });
+      else qc.drafts.delete(entry.path);
+      qcStoreDrafts();
+    };
+    answer.addEventListener("input", save);
+    project.addEventListener("input", save);
+    answer.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); qcSubmit(); }
+      else if (ev.key === "Escape") { ev.preventDefault(); qcFocusCard(); }
+    });
+    form.addEventListener("submit", (ev) => { ev.preventDefault(); qcSubmit(); });
+    qcRenderStatus();
+  }
+
+  function qcLoadDrafts() {
+    let flat = null;
+    try { flat = JSON.parse(sessionStorage.getItem("qc-drafts") || "null"); } catch (err) { flat = null; }
+    if (!flat || typeof flat !== "object") return;
+    for (const [path, value] of Object.entries(flat)) {
+      if (value && typeof value === "object") {
+        qc.drafts.set(path, { answer: String(value.answer || ""), project: String(value.project || "") });
+      }
+    }
+  }
+
+  function qcStoreDrafts() {
+    const flat = {};
+    for (const [path, value] of qc.drafts) flat[path] = value;
+    try { sessionStorage.setItem("qc-drafts", JSON.stringify(flat)); return true; } catch (err) { return false; }
+  }
+
+  async function qcLoadProjects() {
+    try {
+      const vocab = await fetchJSON("/api/timesheet/vocab");
+      qc.projects = Array.isArray(vocab.projects) ? vocab.projects : [];
+    } catch (err) {
+      qc.projects = [];
+    }
+    qcFillProjects(qcEls().scroll.querySelector("#qc-project-list"));
+  }
+
+  function qcFillProjects(list) {
+    if (list) list.innerHTML = qc.projects.map((p) => `<option value="${esc(p)}"></option>`).join("");
+  }
+
+  function qcAlert(text) {
+    const el = qc.form?.alertEl;
+    if (!el) return;
+    el.textContent = text;
+    el.hidden = !text;
+  }
+
+  function qcSyncSubmit() {
+    const entry = qcCurrent();
+    const f = qc.form;
+    if (!entry || !f) return;
+    const st = qcStateOf(entry.path);
+    f.submit.disabled = qc.busy === entry.path || (st !== "open" && st !== "failed");
+    f.submit.textContent = qc.busy === entry.path ? "Submitting…" : st === "failed" ? "Submit again" : st === "open" ? "Submit answer" : "Answer sent";
+  }
+
+  function qcRenderStatus() {
+    const entry = qcCurrent();
+    const f = qc.form;
+    if (!entry || !f) return;
+    const locked = qcLocked(entry.path);
+    f.answer.readOnly = locked;
+    f.project.readOnly = locked;
+    qcSyncSubmit();
+    const box = f.form.querySelector(".qc-progress");
+    const st = qcStateOf(entry.path);
+    const keepNext = box.contains(document.activeElement);
+    if (st === "open") {
+      box.hidden = true;
+      box.replaceChildren();
+      if (keepNext) qcFocusCard();
+      return;
+    }
+    const reached = { submitted: 0, processing: 1, failed: 1, done: 3 }[st];
+    const step = (index, label) => {
+      const kind = index < reached ? "done" : index === reached ? (st === "failed" ? "failed" : "active") : "";
+      const icon = kind === "done" ? "#i-check" : kind === "failed" ? "#i-alert" : st === "processing" ? "#i-clock" : "";
+      return `<li class="${kind}"${kind === "active" || kind === "failed" ? ' aria-current="step"' : ""}><span class="qc-step-mk" aria-hidden="true">${icon ? `<svg><use href="${icon}"/></svg>` : ""}</span>${label}</li>`;
+    };
+    const note = {
+      submitted: "Queued: the brain picks it up in a moment. You can move on to the next card.",
+      processing: "Folding in the brain. This can take a minute or two; you can move on to the next card.",
+      done: "Folded. The card leaves the queue on the next refresh.",
+      failed: "Folding failed: " + (qc.status.get(entry.path)?.detail || "no reason given") + ". Your answer is kept here; submit it again to retry.",
+    }[st];
+    const hasNext = qc.entries.indexOf(entry) < qc.entries.length - 1;
+    box.innerHTML = `<ol class="qc-steps" aria-label="Answer progress">${step(0, "Submitted")}${step(1, st === "failed" ? "Failed" : "Processing")}${step(2, "Done")}</ol>` +
+      `<p class="qc-step-note${st === "failed" ? " qc-fail" : ""}">${esc(note)}</p>` +
+      (st !== "failed" && hasNext ? '<button type="button" class="ts-btn primary qc-next">Next card</button>' : "");
+    box.hidden = false;
+    const next = box.querySelector(".qc-next");
+    if (next) next.addEventListener("click", () => qcStepCard(1));
+    if (qc.focusNext) {
+      qc.focusNext = false;
+      if (next) next.focus(); else qcFocusCard();
+    } else if (keepNext) {
+      if (next) next.focus(); else f.answer.focus();
+    }
+  }
+
+  async function qcSubmit() {
+    const entry = qcCurrent();
+    const f = qc.form;
+    if (!entry || !f || qc.busy || qcLocked(entry.path)) return;
+    qcAlert("");
+    const text = f.answer.value;
+    if (!text.trim()) {
+      qcAlert("Write an answer first. The hub doesn't save an empty one.");
+      f.answer.focus();
+      return;
+    }
+    qc.busy = entry.path;
+    qcSyncSubmit();
+    let failure = null;
+    try {
+      const res = await fetch("/api/questions/answer", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ question_path: entry.path, answer: text, project: f.project.value || null }),
+      });
+      if (!res.ok) failure = { status: res.status, body: await res.text().catch(() => "") };
+    } catch (err) {
+      failure = { status: 0, body: "" };
+    }
+    qc.busy = null;
+    if (failure) {
+      qcAlert(qcSubmitError(failure));
+      qcSyncSubmit();
+      f.answer.focus();
+      return;
+    }
+    qc.status.set(entry.path, { state: "submitted", detail: null });
+    qc.focusNext = true;
+    qcRenderDeck();
+    qcRenderHead();
+    qcRenderStatus();
+    qcSchedule();
+    qcAnnounce("Answer submitted. Folding runs in the background.");
+  }
+
+  function qcSubmitError(failure) {
+    const body = String(failure.body || "");
+    if (failure.status === 404) return "This question is no longer in the queue. It may have been folded elsewhere. Refresh the deck to see what is left.";
+    if (failure.status === 409) return "An answer for this card is already on its way.";
+    if (failure.status === 400) {
+      return body.includes("close marker")
+        ? "The hub refused this answer: it contains the reserved line ANSWER-VERBATIM-161>>>. Remove that line and try again."
+        : "The hub refused this answer. Your text is kept here; check it and try again.";
+    }
+    if (failure.status === 503) {
+      const cause = body.includes("ACTIVITY_QUESTIONS_DIR")
+        ? "Question cards aren't set up on this hub yet: the brain's Question folder isn't mounted (set ACTIVITY_QUESTIONS_DIR)."
+        : body.includes("OPENCLAW_GATEWAY_TOKEN")
+          ? "Answering isn't set up on this hub yet: the brain isn't connected (set OPENCLAW_GATEWAY_TOKEN)."
+          : "Answering isn't set up on this hub yet. Finish the hub's setup, then try again.";
+      return cause + " Your text is kept here.";
+    }
+    if (failure.status === 0) return "The hub didn't answer. Your text is kept here; try again.";
+    return "The hub couldn't take the answer just now. Your text is kept here; try again in a moment.";
+  }
+
+  function qcWireClip() {
+    const root = qcEls().scroll;
+    const clip = root.querySelector(".qc-clip");
+    const q = (sel) => root.querySelector(sel);
+    const c = {
+      root: clip, meta: q(".qc-meta"), enlarge: q(".qc-enlarge"), open: q(".qc-well-open"),
+      pane: q(".dp-pane"), frameEl: q(".qc-frame"), spinner: q(".dp-spinner"),
+      play: q(".qc-play"), playLabel: q(".qc-play-label"), iconPlay: q(".qc-icon-play"), iconPause: q(".qc-icon-pause"),
+      time: q(".qc-time"), scrub: q(".qc-scrub"), tl: q(".qc-tl"), scroller: q(".qc-strip-scroll"), thumbs: [...root.querySelectorAll(".qc-thumb")],
+    };
+    qc.clip = c;
+    qcSizeStrip();
+    c.open.addEventListener("click", qcLbOpen);
+    c.enlarge.addEventListener("click", qcLbOpen);
+    clip.addEventListener("pointerenter", (ev) => { if (ev.pointerType !== "touch" && qc.auto) qcStopClip(); });
+    clip.addEventListener("focusin", qcStopClip);
+    c.thumbs.forEach((t) => {
+      if (!t.disabled) t.addEventListener("click", () => qcSetFrame(Number(t.dataset.frame)));
+    });
+    if (c.play) {
+      c.play.addEventListener("click", qcToggleClip);
+      clip.querySelectorAll("[data-step]").forEach((b) =>
+        b.addEventListener("click", () => qcSetFrame(qc.frame + Number(b.dataset.step))));
+      c.scrub.addEventListener("pointerdown", qcStopClip);
+      c.scrub.addEventListener("input", () => qcSetFrame(Math.round(Number(c.scrub.value) - 0.5)));
+    }
+    qcCurrentFrames().slice(0, QC.PRELOAD).forEach((f) => {
+      const src = qcFrameSrc(f.url);
+      if (src) qcImage(src);
+    });
+    qcRenderClip();
+  }
+
+  function qcImage(src) {
+    let entry = qc.imgs.get(src);
+    if (!entry) {
+      const img = new Image();
+      entry = { img, ok: false, error: false };
+      qc.imgs.set(src, entry);
+      img.draggable = false;
+      img.onload = () => { entry.ok = true; if (qc.shownSrc === src) qcPaintFrame(); };
+      img.onerror = () => { entry.error = true; if (qc.shownSrc === src) qcPaintFrame(); };
+      img.src = src;
+    }
+    return entry;
+  }
+
+  function qcPaintFrame() {
+    const c = qc.clip;
+    if (!c) return;
+    const f = qcCurrentFrames()[qc.frame];
+    clearTimeout(qc.staleTimer);
+    c.spinner.hidden = true;
+    c.frameEl.classList.remove("is-stale");
+    c.open.disabled = true;
+    c.enlarge.disabled = true;
+    const src = f ? qcFrameSrc(f.url) : "";
+    qc.shownSrc = src;
+    if (!src) { qcShowPane("frame-error"); return; }
+    const entry = qcImage(src);
+    if (entry.ok) {
+      if (qc.shownImg !== entry.img) { c.open.replaceChildren(entry.img); qc.shownImg = entry.img; }
+      qcShowPane(null);
+      c.open.disabled = false;
+      c.enlarge.disabled = false;
+      return;
+    }
+    if (entry.error) {
+      c.open.replaceChildren();
+      qc.shownImg = null;
+      qcShowPane("frame-error");
+      return;
+    }
+    qc.staleTimer = setTimeout(() => {
+      c.spinner.hidden = false;
+      if (qc.shownImg) c.frameEl.classList.add("is-stale"); else qcShowPane("frame-loading");
+    }, 160);
+  }
+
+  function qcShowPane(variant) {
+    const c = qc.clip;
+    if (!c) return;
+    if (!variant) { c.pane.replaceChildren(); c.pane.hidden = true; return; }
+    c.pane.replaceChildren();
+    if (variant === "frame-loading") {
+      c.pane.append(dpNode("span", "dp-big", "Loading frame…"));
+    } else if (variant === "frame-error") {
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = '<use href="#i-noframe"/>';
+      const retry = dpNode("button", "dp-wellbtn", "Try again");
+      retry.type = "button";
+      retry.addEventListener("click", () => { if (qc.shownSrc) qc.imgs.delete(qc.shownSrc); qcPaintFrame(); });
+      c.pane.append(icon, dpNode("span", "dp-big", "This frame couldn't be loaded"),
+        dpNode("span", "dp-small", "The hub didn't return the capture. It may have been removed since the question was raised."),
+        retry);
+    }
+    c.pane.hidden = false;
+  }
+
+  function qcRenderClip() {
+    const c = qc.clip;
+    const frames = qcCurrentFrames();
+    if (!c || !frames.length) return;
+    const f = frames[qc.frame];
+    const n = frames.length;
+    c.meta.innerHTML = `<span class="dp-chip time">${esc(f.ts)}</span><span class="dp-chip">frame ${qc.frame + 1} of ${n}</span>`;
+    if (c.time) c.time.textContent = f.ts;
+    if (c.scrub) {
+      c.scrub.value = String(qc.frame + 0.5);
+      c.scrub.setAttribute("aria-valuetext", `${f.ts}, frame ${qc.frame + 1} of ${n}`);
+    }
+    c.thumbs.forEach((t, k) => t.setAttribute("aria-pressed", String(k === qc.frame)));
+    qcRevealThumb();
+    qcPaintFrame();
+    qcSyncPlay();
+  }
+
+  function qcSizeStrip() {
+    const c = qc.clip;
+    if (!c || !c.scroller) return;
+    const width = c.thumbs[0]?.parentElement?.scrollWidth || 0;
+    c.tl.style.width = width > c.scroller.clientWidth ? width + "px" : "";
+  }
+
+  function qcRevealThumb() {
+    const c = qc.clip;
+    const thumb = c.thumbs[qc.frame];
+    if (!c.scroller || !thumb || c.scroller.scrollWidth <= c.scroller.clientWidth) return;
+    const t = thumb.getBoundingClientRect();
+    const s = c.scroller.getBoundingClientRect();
+    if (t.left < s.left) c.scroller.scrollLeft -= s.left - t.left + 6;
+    else if (t.right > s.right) c.scroller.scrollLeft += t.right - s.right + 6;
+  }
+
+  function qcSyncPlay() {
+    const c = qc.clip;
+    if (!c || !c.play) return;
+    c.playLabel.textContent = qc.playing ? "Pause" : "Play";
+    c.play.setAttribute("aria-label", qc.playing ? "Pause" : "Play");
+    c.iconPlay.hidden = qc.playing;
+    c.iconPause.hidden = !qc.playing;
+  }
+
+  function qcStopClip() {
+    clearTimeout(qc.timer);
+    qc.timer = 0;
+    qc.playing = false;
+    qc.auto = false;
+    qcSyncPlay();
+  }
+
+  function qcStartClip() {
+    const frames = qcCurrentFrames();
+    if (!qc.clip?.play || frames.length < 2) return;
+    if (qc.frame >= frames.length - 1) { qc.frame = 0; qcRenderClip(); }
+    qc.playing = true;
+    qcSyncPlay();
+    qc.timer = setTimeout(qcTick, QC.DWELL_MS);
+  }
+
+  function qcTick() {
+    const frames = qcCurrentFrames();
+    if (!qc.playing) return;
+    qc.frame += 1;
+    if (qc.frame >= frames.length - 1) {
+      qc.frame = frames.length - 1;
+      qcRenderClip();
+      qcStopClip();
+      qcAnnounce("Reached the last frame of the clip");
+      return;
+    }
+    qcRenderClip();
+    qc.timer = setTimeout(qcTick, QC.DWELL_MS);
+  }
+
+  function qcToggleClip() {
+    if (qc.playing) qcStopClip(); else qcStartClip();
+  }
+
+  function qcAutoPlay() {
+    if (qc.reduced.matches || state.view !== "qc") return;
+    qc.auto = true;
+    qcStartClip();
+  }
+
+  function qcSetFrame(i) {
+    qcStopClip();
+    const n = qcCurrentFrames().length;
+    qc.frame = Math.min(n - 1, Math.max(0, i));
+    qcRenderClip();
+  }
+
+  function qcLbTransform() {
+    const img = qcEls().lbImg;
+    img.style.transform = "translate(" + qcLb.tx + "px, " + qcLb.ty + "px) scale(" + qcLb.scale + ")";
+    img.style.cursor = qcLb.scale > 1 ? (qcLb.drag ? "grabbing" : "grab") : "zoom-in";
+  }
+
+  function qcLbReset() {
+    qcLb.scale = 1;
+    qcLb.tx = 0;
+    qcLb.ty = 0;
+    qcLbTransform();
+  }
+
+  function qcLbZoom(factor) {
+    qcLb.scale = Math.min(8, Math.max(1, qcLb.scale * factor));
+    if (qcLb.scale === 1) { qcLb.tx = 0; qcLb.ty = 0; }
+    qcLbTransform();
+  }
+
+  function qcLbOpen() {
+    const e = qcEls();
+    const f = qcCurrentFrames()[qc.frame];
+    const src = f ? qcFrameSrc(f.url) : "";
+    if (!src || qcLb.open) return;
+    qcStopClip();
+    qcLb.opener = document.activeElement;
+    e.lbImg.src = src;
+    e.lbImg.alt = "Screen capture at " + f.ts;
+    e.lbTime.textContent = f.ts;
+    qcLb.open = true;
+    qcLbReset();
+    if (!e.lb.open) e.lb.showModal();
+    e.lbClose.focus();
+  }
+
+  function qcLbClose() {
+    const lb = qcEls().lb;
+    if (lb.open) lb.close();
+  }
+
+  function qcLbKeys(ev) {
+    const e = qcEls();
+    if (ev.key === "Tab") {
+      const first = e.lbOut, last = e.lbClose;
+      if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+      else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+    } else if (ev.key === "+" || ev.key === "=") { ev.preventDefault(); qcLbZoom(1.25); }
+    else if (ev.key === "-") { ev.preventDefault(); qcLbZoom(0.8); }
+    else if (ev.key === "0") { ev.preventDefault(); qcLbReset(); }
+  }
+
+  function wireQuestionLightbox() {
+    const e = qcEls();
+    e.lbClose.addEventListener("click", qcLbClose);
+    e.lbIn.addEventListener("click", () => qcLbZoom(1.25));
+    e.lbOut.addEventListener("click", () => qcLbZoom(0.8));
+    e.lbReset.addEventListener("click", qcLbReset);
+    e.lb.addEventListener("keydown", qcLbKeys);
+    e.lb.addEventListener("close", () => {
+      qcLb.open = false;
+      qcLb.drag = null;
+      e.lbImg.removeAttribute("src");
+      const opener = qcLb.opener;
+      qcLb.opener = null;
+      if (opener && opener.isConnected) opener.focus(); else qcFocusCard();
+    });
+    e.lbStage.addEventListener("click", (ev) => { if (ev.target === e.lbStage) qcLbClose(); });
+    e.lbStage.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      qcLbZoom(ev.deltaY < 0 ? 1.15 : 0.87);
+    }, { passive: false });
+    e.lbImg.addEventListener("dblclick", qcLbReset);
+    e.lbImg.addEventListener("pointerdown", (ev) => {
+      if (qcLb.scale <= 1) return;
+      qcLb.drag = { x: ev.clientX, y: ev.clientY, tx: qcLb.tx, ty: qcLb.ty };
+      qcLbTransform();
+      ev.preventDefault();
+    });
+    window.addEventListener("pointermove", (ev) => {
+      if (!qcLb.drag) return;
+      qcLb.tx = qcLb.drag.tx + (ev.clientX - qcLb.drag.x);
+      qcLb.ty = qcLb.drag.ty + (ev.clientY - qcLb.drag.y);
+      qcLbTransform();
+    });
+    window.addEventListener("pointerup", () => {
+      if (!qcLb.drag) return;
+      qcLb.drag = null;
+      qcLbTransform();
+    });
+  }
+
+  function qcOnKeydown(ev) {
+    if (state.view !== "qc" || qcLb.open) return;
+    if (ev.key === "Escape" && qc.deckOpen) { qcCloseDeck(true); return; }
+    if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
+    if (qc.load !== "ready" || !qc.current) return;
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (target && target.closest("#qc-pane")) return;
+    if (target && target.id === "qc-scrub") {
+      if ((ev.key === " " || ev.key === "Spacebar") && !ev.repeat) { ev.preventDefault(); qcToggleClip(); }
+      return;
+    }
+    if (target && target.closest(QC.INTERACTIVE)) return;
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      ev.preventDefault();
+      qcStepCard(ev.key === "ArrowLeft" ? -1 : 1);
+    } else if (ev.key === "Enter" && !ev.repeat) {
+      ev.preventDefault();
+      if (qc.form) qc.form.answer.focus();
+    } else if (ev.key === " " || ev.key === "Spacebar") {
+      if (!ev.repeat) { ev.preventDefault(); qcToggleClip(); }
+    } else if (ev.key === "," || ev.key === ".") {
+      ev.preventDefault();
+      qcSetFrame(qc.frame + (ev.key === "," ? -1 : 1));
+    }
+  }
+
+  function qcSyncDeckMode() {
+    const e = qcEls();
+    e.toggle.hidden = !qc.narrow.matches;
+    e.pane.inert = qc.narrow.matches && !qc.deckOpen;
+    e.main.inert = qc.narrow.matches && qc.deckOpen;
+  }
+
+  function qcOpenDeck() {
+    const e = qcEls();
+    qc.deckOpen = true;
+    e.pane.classList.add("is-open");
+    e.scrim.hidden = false;
+    e.toggle.setAttribute("aria-expanded", "true");
+    qcSyncDeckMode();
+    const first = qc.current || qc.entries[0]?.path;
+    if (first) qcFocusDeck(first);
+  }
+
+  function qcCloseDeck(refocus) {
+    const e = qcEls();
+    const wasOpen = qc.deckOpen;
+    qc.deckOpen = false;
+    e.pane.classList.remove("is-open");
+    e.scrim.hidden = true;
+    e.toggle.setAttribute("aria-expanded", "false");
+    qcSyncDeckMode();
+    if (!refocus || !wasOpen) return;
+    if (e.toggle.hidden) qcFocusCard(); else e.toggle.focus();
+  }
+
+  function showQuestionCards() {
+    if (!qc.started) {
+      qc.started = true;
+      refreshQuestionDeck();
+      return;
+    }
+    refreshQuestionDeck({ quiet: true });
+    qcSyncDeckMode();
+    qcSchedule();
+    const e = qcEls();
+    if (qc.load === "ready" && !e.view.contains(document.activeElement)) qcFocusCard();
+  }
+
+  function hideQuestionCards() {
+    qcStopClip();
+    clearTimeout(qc.pollTimer);
+    qc.pollTimer = 0;
+    qcCloseDeck();
+    qcLbClose();
+  }
+
+  function openDayInTimesheet(day) {
+    if (!/^\d{4}-\d\d-\d\d$/.test(day)) return;
+    const [y, m] = day.split("-").map(Number);
+    state.tsMonthAnchor = new Date(y, m - 1, 1);
+    state.tsSelectedDay = day;
+    showView("ts");
+  }
+
+  function wireQuestionCards() {
+    const e = qcEls();
+    e.prev.addEventListener("click", () => qcStepCard(-1));
+    e.next.addEventListener("click", () => qcStepCard(1));
+    e.toggle.addEventListener("click", () => (qc.deckOpen ? qcCloseDeck(true) : qcOpenDeck()));
+    e.scrim.addEventListener("click", () => qcCloseDeck(true));
+    document.addEventListener("keydown", qcOnKeydown);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) qcStopClip(); });
+    qc.narrow.addEventListener("change", () => qcCloseDeck());
+    qcLoadDrafts();
+    qcLoadProjects();
+    wireQuestionLightbox();
+    qcSyncDeckMode();
+    window.addEventListener("resize", qcSizeStrip);
+  }
+
   // -------------------------------------------------------------- wiring
 
   function wire() {
     $("#rail-machine").addEventListener("click", () => showView("machine"));
     $("#rail-cal").addEventListener("click", () => showView("cal"));
     $("#rail-ts").addEventListener("click", () => showView("ts"));
+    $("#rail-qc").addEventListener("click", () => showView("qc"));
     $("#refresh-btn").addEventListener("click", refreshAll);
     $("#machine-refresh").addEventListener("click", refreshMachines);
     $("#ts-month-prev").addEventListener("click", () => {
@@ -2500,16 +3632,19 @@
       refreshCalendar();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {
+      const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
+      if (e.key === "/" && !typing) {
         e.preventDefault();
         $("#device-filter").focus();
       }
       if (e.ctrlKey && e.key === "1") { e.preventDefault(); showView("machine"); }
       if (e.ctrlKey && e.key === "2") { e.preventDefault(); showView("cal"); }
       if (e.ctrlKey && e.key === "3") { e.preventDefault(); showView("ts"); }
+      if (e.ctrlKey && e.key === "4") { e.preventDefault(); showView("qc"); }
     });
     window.addEventListener("hashchange", () => showView(viewFromHash()));
     wireDayPlayer();
+    wireQuestionCards();
   }
 
   function init() {
