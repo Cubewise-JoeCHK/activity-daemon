@@ -4,6 +4,12 @@ PublishPort=8080:8080
 # devbox-shared (#121, 2026-12-16): lets devbox-caddy reach the hub by
 # container name for the hub.joechowhk.internal vhost.
 Network=devbox-shared.network
+# hub -> gateway answer path (issue #161): the dedicated network sits
+# outside the gateway's trustedProxies ranges (the whole devbox-shared
+# podman network is inside them), so /v1 turn calls take the direct
+# bearer path; the gateway joins it live as alias openclaw-gateway-gw.
+Network=systemd-devbox-hub-gateway.network
+Environment=ACTIVITY_GATEWAY_URL=http://openclaw-gateway-gw:18789
 Environment=TZ=Asia/Hong_Kong
 Volume=/proj/activity-daemon/data:/data
 # brain Question/ read-only mount (issue #160): the pending question

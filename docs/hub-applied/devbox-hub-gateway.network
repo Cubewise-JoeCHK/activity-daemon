@@ -1,0 +1,8 @@
+# Dedicated point-to-point network for the hub -> gateway answer path
+# (activity-daemon issue #161). The gateway classifies every devbox-shared
+# source as trusted-proxy traffic and rejects gateway-authenticated routes
+# (the /v1 turn surface) from it; this network's subnet sits outside
+# gateway.trustedProxies, so hub calls take the direct bearer path. The
+# gateway joins it live with the alias openclaw-gateway-gw (docs/hub-applied).
+[Network]
+NetworkName=systemd-devbox-hub-gateway

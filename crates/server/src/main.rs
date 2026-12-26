@@ -10,6 +10,8 @@
 //! | `ACTIVITY_TOKEN`  | unset                   | require `X-Activity-Token`    |
 //! | `ACTIVITY_CONFIG` | `$ACTIVITY_DATA/config.toml` | server config (`[retention]`, `[retention.minio]`, `[timesheet]`) |
 //! | `ACTIVITY_QUESTIONS_DIR` | unset | brain `Question/` mount for the Question Cards queue (#160); unset = `/api/questions` answers 503 |
+//! | `OPENCLAW_GATEWAY_TOKEN` | unset | bearer token for the question-answer one-shot gateway turn (#161); unset = `/api/questions/answer` answers 503. The value is read into memory only - never logged, never echoed |
+//! | `ACTIVITY_GATEWAY_URL` | `http://openclaw-gateway:18789` | gateway base url for the one-shot turn (#161); the dedicated hub-gateway network reaches the gateway under its network-specific alias |
 //! | `RUST_LOG`        | `info`                  | log filter for library logs (env_logger) |
 //! | `ACTIVITY_MINIO_ACCESS_KEY` | unset         | MinIO tier access key (#39)   |
 //! | `ACTIVITY_MINIO_SECRET_KEY` | unset         | MinIO tier secret key (#39)   |
@@ -122,6 +124,21 @@ fn main() {
         None => println!("question cards: disabled (ACTIVITY_QUESTIONS_DIR unset)"),
     }
 
+    // Answer seam (issue #161): the gateway one-shot turn trigger. The
+    // token value stays in memory and travels only on the outbound
+    // Authorization header - never logged, never echoed. The base url
+    // defaults to the container-to-container address; the dedicated
+    // hub-gateway network reaches the gateway under a network-specific
+    // alias, so `ACTIVITY_GATEWAY_URL` names it there.
+    let gateway_token = std::env::var("OPENCLAW_GATEWAY_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let gateway_base_url = env_or("ACTIVITY_GATEWAY_URL", server::answer::GATEWAY_BASE_URL);
+    match &gateway_token {
+        Some(_) => println!("question answers: gateway trigger enabled ({gateway_base_url})"),
+        None => println!("question answers: disabled (OPENCLAW_GATEWAY_TOKEN unset)"),
+    }
+
     // Library logs (the timesheet worker, issue #43) need a backend:
     // default to info, `RUST_LOG` overrides per env_logger convention.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -141,7 +158,14 @@ fn main() {
     // `[timesheet.style]` back into the config the hub started from.
     .with_config_path(config_path)
     // Issue #160: the brain Question/ mount behind /api/questions.
-    .with_questions_dir(questions_dir);
+    .with_questions_dir(questions_dir)
+    // Issue #161: the gateway one-shot turn behind /api/questions/answer.
+    .with_answer_gateway(
+        gateway_token.map(|bearer_token| server::answer::GatewayConfig {
+            base_url: gateway_base_url,
+            bearer_token,
+        }),
+    );
 
     // Timesheet frame-analysis worker (issue #43): same SQLite file, its
     // own dedicated connection (issue #70 - analysis passes must never hold
