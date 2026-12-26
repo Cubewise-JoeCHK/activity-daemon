@@ -275,6 +275,37 @@ async fn timesheet_view_is_served_in_the_ui_shell() {
     drop(dir);
 }
 
+#[tokio::test]
+async fn question_cards_view_is_served_in_the_ui_shell() {
+    let (dir, state) = test_state("ui-question-cards");
+    let app = build_router(state);
+
+    let res = app.clone().oneshot(get("/")).await.expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body_text(res).await;
+    for needle in [
+        r#"id="rail-qc""#,
+        r#"id="view-qc""#,
+        r#"id="qc-deck""#,
+        r#"id="qc-scroll""#,
+        r#"id="qc-lb""#,
+    ] {
+        assert!(html.contains(needle), "shell carries {needle}");
+    }
+
+    let res = app.oneshot(get("/assets/app.js")).await.expect("oneshot");
+    assert_eq!(res.status(), StatusCode::OK);
+    let js = body_text(res).await;
+    for needle in [
+        "/api/questions",
+        "/api/questions/answer",
+        "/api/questions/answer/status/",
+    ] {
+        assert!(js.contains(needle), "app.js wires {needle}");
+    }
+    drop(dir);
+}
+
 // -------------------------------------------------------------- /api/machines
 
 #[tokio::test]
