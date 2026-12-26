@@ -8,8 +8,10 @@
 //! The turn is triggered over the gateway's container-to-container HTTP API
 //! (`POST {GATEWAY_BASE_URL}/v1/chat/completions`, OpenAI-compatible agent
 //! turn, bearer token from `OPENCLAW_GATEWAY_TOKEN` via the quadlet env).
-//! The request runs in the gateway main session (`x-openclaw-session-key`),
-//! and its user message is the payload contract documented in
+//! The request carries a per-submit session key (`x-openclaw-session-key`:
+//! one fresh one-shot gateway session per submission attempt, never the
+//! interactive main session - issue #170), and its user message is the
+//! payload contract documented in
 //! `docs/question-cards.md`: the brain-relative question path, the owner's
 //! answer verbatim between the `ANSWER-VERBATIM-161` markers, the optional
 //! project, and the ordered fold instructions ending in a
@@ -47,9 +49,24 @@ use crate::{bad_request, json_response, AppState};
 /// container DNS; no caddy path, no external surface).
 pub const GATEWAY_BASE_URL: &str = "http://openclaw-gateway:18789";
 
-/// The gateway main session (`agent:main:main`) - the session the one-shot
-/// fold runs in (issue #161 implementation decision).
-pub const MAIN_SESSION_KEY: &str = "agent:main:main";
+/// Per-submit gateway session key: `agent:main:question-card-<n>` - one
+/// fresh one-shot session per submission attempt, never the interactive
+/// main session (issue #170; that session's transcript outgrew what one
+/// model call can survive).
+pub const QUESTION_CARD_SESSION_PREFIX: &str = "agent:main:question-card-";
+
+/// The next per-submit session key: `<n>` is a monotonic counter seeded
+/// from the epoch in milliseconds on first use, so each submission attempt
+/// gets a session the gateway has never seen (a restarted hub seeds from
+/// the current time and does not re-hand an in-flight turn's key).
+fn next_session_key() -> String {
+    static SUBMIT_COUNTER: Mutex<Option<u64>> = Mutex::new(None);
+    let seed = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(1);
+    let mut counter = SUBMIT_COUNTER.lock().expect("submit counter lock");
+    let n = counter.map_or(seed, |previous| previous.saturating_add(1).max(seed));
+    *counter = Some(n);
+    format!("{QUESTION_CARD_SESSION_PREFIX}{n}")
+}
 
 /// Verbatim markers framing the owner answer inside the turn prompt (the
 /// payload contract; see `docs/question-cards.md`).
@@ -219,7 +236,13 @@ async fn api_submit_answer(
 
     let task_state = state.clone();
     let task_path = body.question_path.clone();
-    tokio::spawn(run_gateway_turn(task_state, gateway, task_path, prompt));
+    tokio::spawn(run_gateway_turn(
+        task_state,
+        gateway,
+        task_path,
+        next_session_key(),
+        prompt,
+    ));
 
     json_response(
         StatusCode::ACCEPTED,
@@ -275,8 +298,8 @@ fn validate_question_path(question_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The one-shot turn prompt: the payload contract the gateway main session
-/// acts on (documented in `docs/question-cards.md`). The answer goes in
+/// The one-shot turn prompt: the payload contract the gateway turn acts on
+/// (documented in `docs/question-cards.md`). The answer goes in
 /// byte-for-byte between the verbatim markers - no trimming, no rewriting.
 /// The project line is single-line by construction (newlines collapsed):
 /// a multiline project value must not be able to forge prompt lines.
@@ -317,7 +340,11 @@ pub fn extract_verbatim_answer(prompt: &str) -> Option<&str> {
 /// Fire the one-shot turn and wait for the completion (up to
 /// `TURN_TIMEOUT`). Returns the reply text on an HTTP success; the error
 /// string names the failure without ever containing the bearer token.
-async fn trigger_gateway_turn(gateway: &GatewayConfig, prompt: &str) -> Result<String, String> {
+async fn trigger_gateway_turn(
+    gateway: &GatewayConfig,
+    session_key: &str,
+    prompt: &str,
+) -> Result<String, String> {
     let url = format!(
         "{}/v1/chat/completions",
         gateway.base_url.trim_end_matches('/')
@@ -334,7 +361,7 @@ async fn trigger_gateway_turn(gateway: &GatewayConfig, prompt: &str) -> Result<S
     let response = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", gateway.bearer_token))
-        .header("x-openclaw-session-key", MAIN_SESSION_KEY)
+        .header("x-openclaw-session-key", session_key)
         .json(&body)
         .send()
         .await
@@ -368,6 +395,7 @@ async fn run_gateway_turn(
     state: AppState,
     gateway: GatewayConfig,
     question_path: String,
+    session_key: String,
     prompt: String,
 ) {
     set_status(
@@ -376,7 +404,7 @@ async fn run_gateway_turn(
         AnswerState::Processing,
         None,
     );
-    let (final_state, detail) = match trigger_gateway_turn(&gateway, &prompt).await {
+    let (final_state, detail) = match trigger_gateway_turn(&gateway, &session_key, &prompt).await {
         Ok(reply) => {
             if reply_marker_line(&reply, FOLDED_MARKER).is_some() {
                 (AnswerState::Done, None)
@@ -443,6 +471,24 @@ fn set_status(map: &StatusMap, question_path: &str, state: AnswerState, detail: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_keys_are_per_submit_and_never_the_main_session() {
+        let first = next_session_key();
+        let second = next_session_key();
+        assert!(first.starts_with(QUESTION_CARD_SESSION_PREFIX));
+        assert!(second.starts_with(QUESTION_CARD_SESSION_PREFIX));
+        let first_n: u64 = first[QUESTION_CARD_SESSION_PREFIX.len()..]
+            .parse()
+            .expect("counter suffix");
+        let second_n: u64 = second[QUESTION_CARD_SESSION_PREFIX.len()..]
+            .parse()
+            .expect("counter suffix");
+        assert!(
+            second_n > first_n,
+            "strictly monotonic per submit: {first} then {second}"
+        );
+    }
 
     #[test]
     fn question_path_validation_rules() {
