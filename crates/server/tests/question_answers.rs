@@ -16,7 +16,9 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use server::answer::{extract_verbatim_answer, AnswerState, GatewayConfig, MAIN_SESSION_KEY};
+use server::answer::{
+    extract_verbatim_answer, AnswerState, GatewayConfig, QUESTION_CARD_SESSION_PREFIX,
+};
 use server::{build_router, AppState};
 use tower::ServiceExt;
 
@@ -236,7 +238,7 @@ const QUESTION_PATH: &str = "2026-12-26/question 1.md";
 
 /// AC1+AC2: the submit endpoint round-trips the answer byte-exact inside
 /// the documented payload, POSTed to the gateway API with the bearer token
-/// and the main-session key.
+/// and a per-submit session key.
 #[tokio::test]
 async fn answer_round_trips_verbatim_to_the_gateway_with_bearer_token() {
     let (base_url, calls) = spawn_stub_gateway(StubReply::folded()).await;
@@ -274,7 +276,14 @@ async fn answer_round_trips_verbatim_to_the_gateway_with_bearer_token() {
     assert_eq!(recorded.len(), 1, "exactly one gateway POST");
     let call = &recorded[0];
     assert_eq!(call.authorization.as_deref(), Some("Bearer test-token-161"));
-    assert_eq!(call.session_key.as_deref(), Some(MAIN_SESSION_KEY));
+    let session_key = call.session_key.as_deref().expect("session key header");
+    assert!(
+        session_key.starts_with(QUESTION_CARD_SESSION_PREFIX),
+        "per-submit session key: {session_key}"
+    );
+    session_key[QUESTION_CARD_SESSION_PREFIX.len()..]
+        .parse::<u64>()
+        .expect("monotonic counter suffix");
     assert_eq!(call.uri, "/v1/chat/completions");
 
     let payload: Value = serde_json::from_slice(&call.body).expect("stub body json");
@@ -549,10 +558,11 @@ async fn unconfigured_questions_mount_answers_503() {
 }
 
 /// A path already submitted or processing answers 409; done paths may be
-/// resubmitted (the status resets).
+/// resubmitted (the status resets), and each attempt gets its own gateway
+/// session.
 #[tokio::test]
 async fn duplicate_submit_conflicts_until_done_then_resets() {
-    let (base_url, _) =
+    let (base_url, calls) =
         spawn_stub_gateway(StubReply::folded_after(Duration::from_millis(1200))).await;
     let (dir, state) = test_state_with_questions("dup", Some(gateway_for(&base_url)));
     write_question(
@@ -599,6 +609,20 @@ async fn duplicate_submit_conflicts_until_done_then_resets() {
         body["state"] == "submitted" || body["state"] == "processing",
         "resubmission reset the status: {body}"
     );
+
+    poll_status(
+        &app,
+        QUESTION_PATH,
+        AnswerState::Done,
+        Duration::from_secs(15),
+    )
+    .await;
+
+    let recorded = calls.lock().expect("stub call lock");
+    assert_eq!(recorded.len(), 2, "one gateway POST per attempt");
+    let first = recorded[0].session_key.as_deref().expect("first key");
+    let second = recorded[1].session_key.as_deref().expect("second key");
+    assert_ne!(first, second, "each attempt gets its own session");
 }
 
 /// Malformed submits answer 400, trigger nothing and leave no status.

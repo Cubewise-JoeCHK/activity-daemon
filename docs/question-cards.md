@@ -85,8 +85,16 @@ podman network. No caddy path, no external surface.
     token, read from the hub's quadlet env into memory only; never
     committed, never logged, never echoed into a response or failure
     detail.
-  - `x-openclaw-session-key: agent:main:main` — the turn runs in the
-    gateway **main session** (implementation decision, issue #161).
+  - `x-openclaw-session-key: agent:main:question-card-<n>` — a **per-submit
+    session**: `<n>` is a monotonic counter seeded from the epoch in
+    milliseconds on first use, so every submission attempt gets a session
+    the gateway has never used, and a restarted hub seeds from the current
+    time instead of re-handing a key an in-flight turn still holds. One-shot
+    turns never share the interactive main session — that session's
+    transcript had outgrown what one model call can survive, and the
+    gateway's stall watchdog aborted every fold turn pinned to it
+    (implementation decision, issue #170, superseding the #161
+    main-session decision; `server::answer::QUESTION_CARD_SESSION_PREFIX`).
 - body (OpenAI chat-completions envelope):
 
 ```json
